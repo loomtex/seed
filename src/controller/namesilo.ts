@@ -78,6 +78,25 @@ export async function registerDomain(
   return { success: false, message: `${reply.detail} (code ${reply.code})` };
 }
 
+/**
+ * Normalize the `nameservers` field of a getDomainInfo reply to a list of
+ * hostnames. NameSilo's JSON (converted from XML) has come in several shapes:
+ * `{ nameserver: ["NS1", "NS2"] }` (current), `[{ nameserver, position }]`,
+ * a single `{ nameserver, position }`, or bare strings.
+ */
+export function parseNameservers(raw: unknown): string[] {
+  const out: string[] = [];
+  const visit = (v: unknown): void => {
+    if (typeof v === "string") out.push(v);
+    else if (Array.isArray(v)) v.forEach(visit);
+    else if (v && typeof v === "object" && "nameserver" in v) {
+      visit((v as { nameserver: unknown }).nameserver);
+    }
+  };
+  visit(raw);
+  return out;
+}
+
 /** Get domain info (nameservers, expiry, lock status). */
 export async function getDomainInfo(
   config: NameSiloConfig,
@@ -99,21 +118,16 @@ export async function getDomainInfo(
     return null;
   }
 
-  // NameSilo returns nameservers as an array of { nameserver, position } objects
   const info = (data as {
     reply?: {
-      nameservers?: { nameserver: string; position: number }[] | { nameserver: string; position: number };
+      nameservers?: unknown;
       expires?: string;
       locked?: string;
       status?: string;
     };
   }).reply;
 
-  const rawNs = info?.nameservers;
-  const nsList = rawNs
-    ? (Array.isArray(rawNs) ? rawNs : [rawNs])
-    : [];
-  const nameservers = nsList.map((ns) => ns.nameserver);
+  const nameservers = parseNameservers(info?.nameservers);
 
   return {
     nameservers,
