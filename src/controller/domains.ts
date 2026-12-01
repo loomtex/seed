@@ -7,12 +7,18 @@
 // For pre-owned domains (register=false):
 //   Pending → Delegated → ZoneReady
 //
-// On any error, phase moves to Error with a message. The controller retries
-// on the next reconcile cycle (periodic or informer-triggered).
+// Failures depend on whether the domain has ever reached ZoneReady
+// (status.provisionedAt):
+//   - never provisioned → Error, retried from Pending
+//   - provisioned       → Degraded: the zone stays, the DNS reconciler holds
+//                         its records, and only the ZoneReady checks are
+//                         retried (never registration/delegation again)
+// Both retry with exponential backoff (status.failures, status.retryAt), so a
+// registrar or pdns bug can't turn into a tight API loop.
 
 import * as k8s from "@kubernetes/client-node";
 import { log, recordEvent } from "../shared/kube.js";
-import type { SeedDomain, SeedDomainStatus, SeedDomainPhase } from "../shared/types.js";
+import type { SeedDomain, SeedDomainStatus } from "../shared/types.js";
 import {
   checkAvailability,
   registerDomain,
@@ -141,6 +147,63 @@ function soaSerial(): string {
   return `${y}${m}${d}01`;
 }
 
+const RETRY_BASE_MS = 30_000;
+const RETRY_MAX_MS = 3_600_000;
+const REFRESH_INTERVAL_MS = 86_400_000;
+
+/** Backoff before retry number `failures` (1-based): 30s doubling, capped at 1h. */
+export function retryDelayMs(failures: number): number {
+  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, failures - 1), RETRY_MAX_MS);
+}
+
+/**
+ * Status after a failure: Degraded if the domain was ever provisioned,
+ * otherwise Error. Bumps the failure count and schedules the retry.
+ */
+export function failedStatus(status: SeedDomainStatus, message: string, now: Date): SeedDomainStatus {
+  const failures = (status.failures ?? 0) + 1;
+  return {
+    ...status,
+    phase: status.provisionedAt ? "Degraded" : "Error",
+    zoneReady: status.provisionedAt ? status.zoneReady : false,
+    failures,
+    retryAt: new Date(now.getTime() + retryDelayMs(failures)).toISOString(),
+    message,
+  };
+}
+
+/** Status once the zone checks pass: ZoneReady, failure tracking cleared. */
+export function zoneReadyStatus(status: SeedDomainStatus, now: Date): SeedDomainStatus {
+  return {
+    ...status,
+    phase: "ZoneReady",
+    zoneReady: true,
+    provisionedAt: status.provisionedAt ?? now.toISOString(),
+    failures: 0,
+    retryAt: undefined,
+    message: "",
+  };
+}
+
+/**
+ * Whether a domain should be reconciled now. ZoneReady domains are refreshed
+ * once a day; Error/Degraded wait for retryAt; everything else is in progress.
+ */
+export function isDue(status: SeedDomainStatus | undefined, now: Date): boolean {
+  if (!status) return true;
+  switch (status.phase) {
+    case "ZoneReady": {
+      const last = status.lastSyncedAt ? new Date(status.lastSyncedAt).getTime() : 0;
+      return !status.zoneReady || now.getTime() - last >= REFRESH_INTERVAL_MS;
+    }
+    case "Error":
+    case "Degraded":
+      return !status.retryAt || new Date(status.retryAt).getTime() <= now.getTime();
+    default:
+      return true;
+  }
+}
+
 /**
  * Reconcile a single SeedDomain through its state machine.
  * Returns the new status to apply.
@@ -153,7 +216,7 @@ async function reconcileDomain(
 ): Promise<SeedDomainStatus> {
   const name = domain.spec.name;
   const phase = domain.status?.phase ?? "Pending";
-  const now = new Date().toISOString();
+  const now = new Date();
 
   const status: SeedDomainStatus = {
     phase,
@@ -162,16 +225,20 @@ async function reconcileDomain(
     zoneReady: domain.status?.zoneReady ?? false,
     registrarDomainId: domain.status?.registrarDomainId,
     expiresAt: domain.status?.expiresAt,
+    provisionedAt: domain.status?.provisionedAt,
+    failures: domain.status?.failures,
+    retryAt: domain.status?.retryAt,
     message: "",
-    lastSyncedAt: now,
+    lastSyncedAt: now.toISOString(),
   };
+  const fail = (message: string): SeedDomainStatus => failedStatus(status, message, now);
 
   try {
     switch (phase) {
       case "Pending": {
         if (domain.spec.register) {
           if (!namesilo) {
-            return { ...status, phase: "Error", message: "registrar API key not configured" };
+            return fail("registrar API key not configured");
           }
           // Check if we already own this domain (handles seed recreation,
           // controller restart, etc.)
@@ -188,7 +255,7 @@ async function reconcileDomain(
           // Not in our account — check availability
           const available = await checkAvailability(namesilo, name);
           if (!available) {
-            return { ...status, phase: "Error", message: `${name} is not available for registration and not in our account` };
+            return fail(`${name} is not available for registration and not in our account`);
           }
           // Available — proceed to registration
           return { ...status, phase: "Registering" };
@@ -200,7 +267,7 @@ async function reconcileDomain(
 
       case "Registering": {
         if (!namesilo) {
-          return { ...status, phase: "Error", message: "registrar API key not configured" };
+          return fail("registrar API key not configured");
         }
         const result = await registerDomain(namesilo, name, PLATFORM_NAMESERVERS);
         if (result.success) {
@@ -213,17 +280,17 @@ async function reconcileDomain(
           log(COMPONENT, `${name} registration returned error but domain is in our account`);
           return { ...status, phase: "Registered", registered: true, expiresAt: info.expires };
         }
-        return { ...status, phase: "Error", message: `registration failed: ${result.message}` };
+        return fail(`registration failed: ${result.message}`);
       }
 
       case "Registered": {
         // Verify/set nameservers
         if (!namesilo) {
-          return { ...status, phase: "Error", message: "registrar API key not configured" };
+          return fail("registrar API key not configured");
         }
         const info = await getDomainInfo(namesilo, name);
         if (!info) {
-          return { ...status, phase: "Error", message: "could not fetch domain info" };
+          return fail("could not fetch domain info");
         }
 
         status.expiresAt = info.expires;
@@ -244,13 +311,13 @@ async function reconcileDomain(
 
       case "Delegating": {
         if (!namesilo) {
-          return { ...status, phase: "Error", message: "registrar API key not configured" };
+          return fail("registrar API key not configured");
         }
         const ok = await changeNameServers(namesilo, name, PLATFORM_NAMESERVERS);
         if (ok) {
           return { ...status, phase: "Delegated", nsConfigured: true };
         }
-        return { ...status, phase: "Error", message: "failed to set nameservers" };
+        return fail("failed to set nameservers");
       }
 
       case "Delegated": {
@@ -258,39 +325,45 @@ async function reconcileDomain(
         const ok = await createPdnsZone(pdnsApiUrl, pdnsApiKey, name);
         if (ok) {
           log(COMPONENT, `${name} zone ready`);
-          return { ...status, phase: "ZoneReady", zoneReady: true };
+          return zoneReadyStatus(status, now);
         }
-        return { ...status, phase: "Error", message: "failed to create zone in pdns" };
+        return fail("failed to create zone in pdns");
       }
 
-      case "ZoneReady": {
-        // Verify zone health (SOA/NS present) — self-heal if missing
-        const healthy = await ensureZoneHealthy(pdnsApiUrl, pdnsApiKey,
-          name.endsWith(".") ? name : `${name}.`);
-        if (!healthy) {
-          return { ...status, phase: "Error", zoneReady: false, message: "zone missing SOA/NS and repair failed" };
+      case "ZoneReady":
+      case "Degraded": {
+        // Verify the zone (recreate it if it's gone, repair SOA/NS). Never
+        // re-runs registration or delegation for a provisioned domain.
+        const ok = await createPdnsZone(pdnsApiUrl, pdnsApiKey, name);
+        if (!ok) {
+          return fail("zone check failed: could not create or repair zone in pdns");
         }
-        // Refresh expiry if we have registrar access
+        // Refresh expiry if we have registrar access — best effort, a
+        // registrar failure never degrades a working zone
         if (namesilo && domain.spec.register) {
-          const info = await getDomainInfo(namesilo, name);
-          if (info) {
-            status.expiresAt = info.expires;
+          try {
+            const info = await getDomainInfo(namesilo, name);
+            if (info) status.expiresAt = info.expires;
+          } catch (err) {
+            log(COMPONENT, `${name} expiry refresh failed: ${err}`);
           }
         }
-        return { ...status, zoneReady: true };
+        if (phase === "Degraded") log(COMPONENT, `${name} recovered`);
+        return zoneReadyStatus(status, now);
       }
 
       case "Error": {
-        // Retry from the beginning
+        // Never provisioned — retry from the beginning (failures/retryAt
+        // carry over so backoff keeps growing until ZoneReady)
         log(COMPONENT, `${name} retrying from Pending (was: ${domain.status?.message})`);
-        return { ...status, phase: "Pending", message: "" };
+        return { ...status, phase: "Pending" };
       }
 
       default:
         return status;
     }
   } catch (err) {
-    return { ...status, phase: "Error", message: String(err) };
+    return fail(String(err));
   }
 }
 
@@ -388,14 +461,10 @@ export function startDomainController(
           continue;
         }
 
-        // Skip if already in terminal state and not due for refresh
-        if (domain.status?.phase === "ZoneReady" && domain.status?.zoneReady) {
-          // Refresh expiry every 24h
-          const lastSync = domain.status.lastSyncedAt
-            ? new Date(domain.status.lastSyncedAt).getTime()
-            : 0;
-          if (Date.now() - lastSync < 86_400_000) continue;
-        }
+        // Skip ZoneReady domains until their daily refresh and failed ones
+        // until retryAt. Every pass that runs writes status, so this is also
+        // what stops the write → informer → reconcile loop.
+        if (!isDue(domain.status, new Date())) continue;
 
         const newStatus = await reconcileDomain(
           domain,
@@ -404,44 +473,42 @@ export function startDomainController(
           pdnsApiKey,
         );
 
-        // Update status if changed
+        // Always record the pass (lastSyncedAt drives the daily refresh)
         const phaseChanged = newStatus.phase !== domain.status?.phase;
-        const zoneChanged = newStatus.zoneReady !== domain.status?.zoneReady;
-        if (phaseChanged || zoneChanged || newStatus.phase !== "ZoneReady") {
-          try {
-            const existing = await custom.getNamespacedCustomObject({
-              group: CRD_GROUP,
-              version: CRD_VERSION,
-              namespace: ns,
-              plural: CRD_PLURAL,
+        try {
+          const existing = await custom.getNamespacedCustomObject({
+            group: CRD_GROUP,
+            version: CRD_VERSION,
+            namespace: ns,
+            plural: CRD_PLURAL,
+            name,
+          }) as SeedDomain;
+          existing.status = newStatus;
+          await custom.replaceNamespacedCustomObjectStatus({
+            group: CRD_GROUP,
+            version: CRD_VERSION,
+            namespace: ns,
+            plural: CRD_PLURAL,
+            name,
+            body: existing,
+          });
+          if (phaseChanged) {
+            log(COMPONENT, `${domain.spec.name}: ${domain.status?.phase ?? "new"} → ${newStatus.phase}`);
+            // Emit k8s Event for phase transitions
+            const failed = newStatus.phase === "Error" || newStatus.phase === "Degraded";
+            const eventType = failed ? "Warning" : "Normal";
+            const reason = newStatus.phase === "Error" ? "ReconcileError" : `Phase${newStatus.phase}`;
+            const msg = newStatus.message || `transitioned to ${newStatus.phase}`;
+            await recordEvent(core, {
+              apiVersion: `${CRD_GROUP}/${CRD_VERSION}`,
+              kind: "SeedDomain",
               name,
-            }) as SeedDomain;
-            existing.status = newStatus;
-            await custom.replaceNamespacedCustomObjectStatus({
-              group: CRD_GROUP,
-              version: CRD_VERSION,
               namespace: ns,
-              plural: CRD_PLURAL,
-              name,
-              body: existing,
-            });
-            if (phaseChanged) {
-              log(COMPONENT, `${domain.spec.name}: ${domain.status?.phase ?? "new"} → ${newStatus.phase}`);
-              // Emit k8s Event for phase transitions
-              const eventType = newStatus.phase === "Error" ? "Warning" : "Normal";
-              const reason = newStatus.phase === "Error" ? "ReconcileError" : `Phase${newStatus.phase}`;
-              const msg = newStatus.message || `transitioned to ${newStatus.phase}`;
-              await recordEvent(core, {
-                apiVersion: `${CRD_GROUP}/${CRD_VERSION}`,
-                kind: "SeedDomain",
-                name,
-                namespace: ns,
-                uid: domain.metadata?.uid,
-              }, eventType, reason, msg);
-            }
-          } catch (err) {
-            log(COMPONENT, `status update failed for ${name}: ${err}`);
+              uid: domain.metadata?.uid,
+            }, eventType, reason, msg);
           }
+        } catch (err) {
+          log(COMPONENT, `status update failed for ${name}: ${err}`);
         }
       }
     } catch (err) {

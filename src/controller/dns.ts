@@ -2,8 +2,16 @@
 //
 // Mark-sweep approach: every rrset we REPLACE gets a "seed:sdr" comment tag.
 // After applying desired records, we sweep pdns for any rrsets with our tag
-// that aren't in the current desired set — catching orphans from deleted CRDs,
-// controller restarts, or pdns data loss.
+// that no SeedDNSRecord claims — catching orphans from deleted CRDs and
+// previous controller generations.
+//
+// The sweep keys off CRD existence, not record state: a record that exists
+// but can't be published right now (domain not ZoneReady, no LB IP, pdns
+// error) keeps whatever is in pdns. Its state says which:
+//   Synced  — published and current
+//   Held    — in pdns, not refreshed (last published value kept)
+//   Pending — not in pdns, can't be published yet
+//   Error   — never publishable (blacklisted name)
 //
 // Bootstrap records (SOA, NS, glue) use "seed:bootstrap" tag and are managed
 // by pdns-sync-zones — we never touch those.
@@ -11,7 +19,7 @@
 import * as k8s from "@kubernetes/client-node";
 import { log, stableStringify } from "../shared/kube.js";
 import { readFile } from "node:fs/promises";
-import type { SeedDNSRecord, SeedDNSRecordStatus, SeedDomain } from "../shared/types.js";
+import type { SeedDNSRecord, SeedDNSRecordState, SeedDNSRecordStatus, SeedDomain } from "../shared/types.js";
 
 const CRD_GROUP = "seed.loom.farm";
 const CRD_VERSION = "v1alpha1";
@@ -46,6 +54,54 @@ interface RRSet {
 /** Comment tag stamped on every rrset managed by the controller. */
 const COMMENT_TAG = "seed:sdr";
 const COMMENT_ACCOUNT = "seed-controller";
+
+/** An rrset as listed by the pdns zone API. */
+export interface PdnsRRSet {
+  name: string;
+  type: string;
+  comments?: { content: string }[];
+}
+
+export function recordKey(name: string, type: string): string {
+  return `${name}|${type}`;
+}
+
+/** Keys of the rrsets in a zone listing that carry our comment tag. */
+export function taggedKeys(rrsets: PdnsRRSet[]): Set<string> {
+  return new Set(
+    rrsets
+      .filter((r) => r.comments?.some((c) => c.content === COMMENT_TAG))
+      .map((r) => recordKey(r.name, r.type)),
+  );
+}
+
+/** Tagged rrsets that no SeedDNSRecord claims (`keep`): the ones to delete. */
+export function planSweep(rrsets: PdnsRRSet[], keep: Set<string>): { name: string; type: string }[] {
+  return rrsets
+    .filter((r) => r.comments?.some((c) => c.content === COMMENT_TAG))
+    .filter((r) => !keep.has(recordKey(r.name, r.type)))
+    .map((r) => ({ name: r.name, type: r.type }));
+}
+
+/**
+ * State of a record that couldn't be published this pass. `inPdns` is
+ * undefined when the zone couldn't be listed; then nothing was swept either,
+ * so a previously published record is still Held.
+ */
+export function blockedState(
+  inPdns: boolean | undefined,
+  prev: SeedDNSRecordState | undefined,
+): SeedDNSRecordState {
+  if (inPdns === undefined) return prev === "Synced" || prev === "Held" ? "Held" : "Pending";
+  return inPdns ? "Held" : "Pending";
+}
+
+/** Why a domainRef'd record can't be published, given its domain's phase. */
+export function domainBlockedReason(domain: string, phase: string | undefined): string {
+  if (phase === undefined) return `no SeedDomain ${domain} in this namespace`;
+  if (phase === "Degraded") return `domain ${domain} is Degraded`;
+  return `waiting for domain ${domain} zone (phase: ${phase})`;
+}
 
 /** Load the pdns API key from a file path. */
 export async function loadPdnsApiKey(keyFile: string): Promise<string> {
@@ -106,7 +162,10 @@ export function startDNSReconciler(
 ): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Load all SeedDomains and build a map of domain name → phase. */
+  /**
+   * Load all SeedDomains: "namespace|domain name" → phase. Keyed by namespace
+   * so a record can only use a domain its own namespace declares.
+   */
   async function loadDomainPhases(): Promise<Map<string, string>> {
     const phases = new Map<string, string>();
     try {
@@ -116,7 +175,7 @@ export function startDNSReconciler(
         plural: "seeddomains",
       }) as { items: SeedDomain[] };
       for (const domain of result.items) {
-        phases.set(domain.spec.name, domain.status?.phase ?? "Pending");
+        phases.set(`${domain.metadata?.namespace ?? ""}|${domain.spec.name}`, domain.status?.phase ?? "Pending");
       }
     } catch {
       // CRD may not exist yet
@@ -146,20 +205,23 @@ export function startDNSReconciler(
       const domainPhases = await loadDomainPhases();
 
       const records = result.items;
-      // Group rrsets by zone
       const rrsetsByZone = new Map<string, RRSet[]>();
-      const desiredByZone = new Map<string, Set<string>>(); // zone → set of "name|type"
+      // zone → keys of every rrset with a SeedDNSRecord, publishable or not.
+      // The sweep never deletes these.
+      const keepByZone = new Map<string, Set<string>>();
+      const published: { record: SeedDNSRecord; zone: string; resolved: { content: string }[] }[] = [];
+      const blocked: { record: SeedDNSRecord; zone: string; key: string; reason: string }[] = [];
       const statusUpdates: { record: SeedDNSRecord; status: SeedDNSRecordStatus }[] = [];
 
-      // Resolve all records and build REPLACE rrsets
       for (const record of records) {
-        const key = `${record.spec.name}|${record.spec.type}`;
+        const key = recordKey(record.spec.name, record.spec.type);
 
         // Check blacklist — set error status and skip
         if (isDNSNameBlacklisted(record.spec.name)) {
           statusUpdates.push({
             record,
             status: {
+              state: "Error",
               synced: false,
               message: `blacklisted domain: ${record.spec.name} — internal domains cannot have external DNS records`,
               lastSyncedAt: record.status?.lastSyncedAt || "",
@@ -168,113 +230,124 @@ export function startDNSReconciler(
           continue;
         }
 
-        // Check domainRef — skip if domain zone not ready
+        const zone = zoneForRecord(record);
+        if (!keepByZone.has(zone)) keepByZone.set(zone, new Set());
+        keepByZone.get(zone)!.add(key);
+
+        // Check domainRef — the record's own namespace must have the domain
+        // ZoneReady (a Degraded domain's records are held, not refreshed)
         if (record.spec.domainRef?.name) {
-          const phase = domainPhases.get(record.spec.domainRef.name);
+          const domainName = record.spec.domainRef.name;
+          const phase = domainPhases.get(`${record.metadata?.namespace ?? ""}|${domainName}`);
           if (phase !== "ZoneReady") {
-            statusUpdates.push({
-              record,
-              status: {
-                synced: false,
-                message: `waiting for domain ${record.spec.domainRef.name} zone (phase: ${phase ?? "unknown"})`,
-                lastSyncedAt: record.status?.lastSyncedAt || "",
-              },
-            });
+            blocked.push({ record, zone, key, reason: domainBlockedReason(domainName, phase) });
             continue;
           }
         }
 
         const resolved = await resolveRecords(core, record);
-
-        if (resolved && resolved.length > 0) {
-          const zone = zoneForRecord(record);
-          if (!rrsetsByZone.has(zone)) rrsetsByZone.set(zone, []);
-          if (!desiredByZone.has(zone)) desiredByZone.set(zone, new Set());
-          desiredByZone.get(zone)!.add(key);
-          rrsetsByZone.get(zone)!.push({
-            name: record.spec.name,
-            type: record.spec.type,
-            ttl: record.spec.ttl,
-            changetype: "REPLACE",
-            records: resolved.map((r) => ({ content: r.content, disabled: false })),
-            comments: [{ content: COMMENT_TAG, account: COMMENT_ACCOUNT, modified_at: Math.floor(Date.now() / 1000) }],
-          });
-          statusUpdates.push({
+        if (!resolved || resolved.length === 0) {
+          blocked.push({
             record,
-            status: {
-              synced: true,
-              resolvedRecords: resolved,
-              message: "",
-              lastSyncedAt: new Date().toISOString(),
-            },
+            zone,
+            key,
+            reason: record.spec.sourceRef
+              ? `waiting for LoadBalancer IP on Service/${record.spec.sourceRef.name}`
+              : "no records to sync",
           });
-        } else {
-          // Can't resolve yet — mark as pending
-          statusUpdates.push({
-            record,
-            status: {
-              synced: false,
-              message: record.spec.sourceRef
-                ? `waiting for LoadBalancer IP on Service/${record.spec.sourceRef.name}`
-                : "no records to sync",
-              lastSyncedAt: record.status?.lastSyncedAt || "",
-            },
-          });
+          continue;
         }
+
+        if (!rrsetsByZone.has(zone)) rrsetsByZone.set(zone, []);
+        rrsetsByZone.get(zone)!.push({
+          name: record.spec.name,
+          type: record.spec.type,
+          ttl: record.spec.ttl,
+          changetype: "REPLACE",
+          records: resolved.map((r) => ({ content: r.content, disabled: false })),
+          comments: [{ content: COMMENT_TAG, account: COMMENT_ACCOUNT, modified_at: Math.floor(Date.now() / 1000) }],
+        });
+        published.push({ record, zone, resolved });
       }
 
       // Apply to pdns — one PATCH per zone (REPLACE phase)
+      const failedZones = new Set<string>();
       let totalReplaced = 0;
       for (const [zone, rrsets] of rrsetsByZone) {
         if (rrsets.length === 0) continue;
         const url = `${pdnsApiUrl}/api/v1/servers/localhost/zones/${zone}`;
-        const resp = await fetch(url, {
-          method: "PATCH",
-          headers: {
-            "X-API-Key": pdnsApiKey,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ rrsets }),
-        });
-
-        if (!resp.ok) {
-          const body = await resp.text();
-          log("dns", `pdns API error for zone ${zone} (${resp.status}): ${body}`);
+        try {
+          const resp = await fetch(url, {
+            method: "PATCH",
+            headers: {
+              "X-API-Key": pdnsApiKey,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ rrsets }),
+          });
+          if (!resp.ok) {
+            const body = await resp.text();
+            log("dns", `pdns API error for zone ${zone} (${resp.status}): ${body}`);
+            failedZones.add(zone);
+            continue;
+          }
+        } catch (err) {
+          log("dns", `pdns API error for zone ${zone}: ${err}`);
+          failedZones.add(zone);
           continue;
         }
 
-        totalReplaced += rrsets.filter((r) => r.changetype === "REPLACE").length;
+        totalReplaced += rrsets.length;
       }
 
       if (totalReplaced > 0) {
-        log("dns", `synced ${totalReplaced} record(s) across ${rrsetsByZone.size} zone(s)`);
+        log("dns", `synced ${totalReplaced} record(s) across ${rrsetsByZone.size - failedZones.size} zone(s)`);
       }
 
-      // Sweep: query pdns for all rrsets with our comment tag, DELETE any
-      // that aren't in the current desired set. This catches orphans from
-      // deleted CRDs, previous controller generations, and pdns restarts.
-      const allZones = new Set([pdnsZone, ...rrsetsByZone.keys()]);
+      for (const { record, zone, resolved } of published) {
+        if (failedZones.has(zone)) {
+          blocked.push({
+            record,
+            zone,
+            key: recordKey(record.spec.name, record.spec.type),
+            reason: `pdns update failed for zone ${zone}`,
+          });
+          continue;
+        }
+        statusUpdates.push({
+          record,
+          status: {
+            state: "Synced",
+            synced: true,
+            resolvedRecords: resolved,
+            message: "",
+            lastSyncedAt: new Date().toISOString(),
+          },
+        });
+      }
+
+      // Sweep: DELETE tagged rrsets that no SeedDNSRecord claims. Records that
+      // exist but can't be published right now are in keepByZone, so a
+      // registrar/pdns/LB problem leaves their rrsets alone. Also learn which
+      // tagged rrsets are present, to tell Held from Pending.
+      const allZones = new Set([pdnsZone, ...keepByZone.keys()]);
+      const presentByZone = new Map<string, Set<string>>();
       let totalSwept = 0;
       for (const zone of allZones) {
-        const desired = desiredByZone.get(zone) ?? new Set<string>();
+        const keep = keepByZone.get(zone) ?? new Set<string>();
         try {
           const zoneResp = await fetch(
             `${pdnsApiUrl}/api/v1/servers/localhost/zones/${zone}?rrsets=true`,
             { headers: { "X-API-Key": pdnsApiKey } },
           );
           if (!zoneResp.ok) continue;
-          const zoneData = await zoneResp.json() as { rrsets: { name: string; type: string; comments?: { content: string }[] }[] };
+          const zoneData = await zoneResp.json() as { rrsets: PdnsRRSet[] };
+          presentByZone.set(zone, taggedKeys(zoneData.rrsets));
 
-          const toDelete: RRSet[] = [];
-          for (const rrset of zoneData.rrsets) {
-            const hasOurTag = rrset.comments?.some((c) => c.content === COMMENT_TAG);
-            if (!hasOurTag) continue;
-            const key = `${rrset.name}|${rrset.type}`;
-            if (!desired.has(key)) {
-              toDelete.push({ name: rrset.name, type: rrset.type, ttl: 0, changetype: "DELETE", records: [] });
-              log("dns", `sweeping orphan ${rrset.type} ${rrset.name} from ${zone}`);
-            }
-          }
+          const toDelete: RRSet[] = planSweep(zoneData.rrsets, keep).map((k) => {
+            log("dns", `sweeping orphan ${k.type} ${k.name} from ${zone}`);
+            return { name: k.name, type: k.type, ttl: 0, changetype: "DELETE", records: [] };
+          });
 
           if (toDelete.length > 0) {
             await fetch(`${pdnsApiUrl}/api/v1/servers/localhost/zones/${zone}`, {
@@ -292,8 +365,24 @@ export function startDNSReconciler(
         log("dns", `swept ${totalSwept} orphaned record(s)`);
       }
 
+      for (const { record, zone, key, reason } of blocked) {
+        const state = blockedState(presentByZone.get(zone)?.has(key), record.status?.state);
+        statusUpdates.push({
+          record,
+          status: {
+            state,
+            synced: false,
+            ...(state === "Held" && record.status?.resolvedRecords
+              ? { resolvedRecords: record.status.resolvedRecords }
+              : {}),
+            message: state === "Held" ? `held (last published value kept): ${reason}` : reason,
+            lastSyncedAt: record.status?.lastSyncedAt || "",
+          },
+        });
+      }
+
       // Update CRD statuses — skip no-op updates to avoid informer feedback loop.
-      // Compare synced, message, and resolvedRecords; ignore lastSyncedAt.
+      // Compare state, synced, message, and resolvedRecords; ignore lastSyncedAt.
       for (const { record, status } of statusUpdates) {
         const name = record.metadata?.name;
         const ns = record.metadata?.namespace;
@@ -302,6 +391,7 @@ export function startDNSReconciler(
         // Skip if status hasn't meaningfully changed
         const prev = record.status;
         if (prev
+          && prev.state === status.state
           && prev.synced === status.synced
           && prev.message === status.message
           && stableStringify(prev.resolvedRecords) === stableStringify(status.resolvedRecords)) {

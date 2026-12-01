@@ -221,6 +221,7 @@ let
             status = {
               type = "object";
               properties = {
+                state = { type = "string"; enum = [ "Synced" "Held" "Pending" "Error" ]; };
                 synced = { type = "boolean"; };
                 resolvedRecords = {
                   type = "array";
@@ -241,7 +242,7 @@ let
         additionalPrinterColumns = [
           { name = "DNS Name"; type = "string"; jsonPath = ".spec.name"; }
           { name = "Type"; type = "string"; jsonPath = ".spec.type"; }
-          { name = "Synced"; type = "boolean"; jsonPath = ".status.synced"; }
+          { name = "State"; type = "string"; jsonPath = ".status.state"; }
           { name = "Age"; type = "date"; jsonPath = ".metadata.creationTimestamp"; }
         ];
       }];
@@ -283,13 +284,16 @@ let
               properties = {
                 phase = { type = "string"; enum = [
                   "Pending" "Registering" "Registered" "Delegating"
-                  "Delegated" "ZoneReady" "Error"
+                  "Delegated" "ZoneReady" "Degraded" "Error"
                 ]; };
                 registered = { type = "boolean"; };
                 nsConfigured = { type = "boolean"; };
                 zoneReady = { type = "boolean"; };
                 registrarDomainId = { type = "string"; };
                 expiresAt = { type = "string"; };
+                provisionedAt = { type = "string"; };
+                failures = { type = "integer"; };
+                retryAt = { type = "string"; };
                 message = { type = "string"; };
                 lastSyncedAt = { type = "string"; };
               };
@@ -301,6 +305,8 @@ let
           { name = "Domain"; type = "string"; jsonPath = ".spec.name"; }
           { name = "Phase"; type = "string"; jsonPath = ".status.phase"; }
           { name = "Zone Ready"; type = "boolean"; jsonPath = ".status.zoneReady"; }
+          { name = "Retry At"; type = "string"; jsonPath = ".status.retryAt"; priority = 1; }
+          { name = "Message"; type = "string"; jsonPath = ".status.message"; priority = 1; }
           { name = "Expires"; type = "string"; jsonPath = ".status.expiresAt"; }
           { name = "Age"; type = "date"; jsonPath = ".metadata.creationTimestamp"; }
         ];

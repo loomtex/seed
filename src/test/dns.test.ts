@@ -9,6 +9,14 @@ import {
   resolveDNSName,
 } from "../controller/manifests.js";
 import type { SeedMeta, CombineDomainConfig } from "../shared/types.js";
+import {
+  blockedState,
+  domainBlockedReason,
+  planSweep,
+  recordKey,
+  taggedKeys,
+  type PdnsRRSet,
+} from "../controller/dns.js";
 
 function makeMeta(overrides?: Partial<SeedMeta>): SeedMeta {
   return {
@@ -345,5 +353,51 @@ describe("generateDomainCRD", () => {
 
     assert.equal(crd.metadata.labels?.["seed.loom.farm/generation"], "gen456");
     assert.equal(crd.metadata.labels?.["seed.loom.farm/managed-by"], "seed");
+  });
+});
+
+describe("DNS sweep and record state", () => {
+  const tag = [{ content: "seed:sdr" }];
+  const zone: PdnsRRSet[] = [
+    { name: "silo.loom.farm.", type: "AAAA", comments: tag },
+    { name: "gone.loom.farm.", type: "AAAA", comments: tag },
+    { name: "loom.farm.", type: "SOA", comments: [{ content: "seed:bootstrap" }] },
+    { name: "manual.loom.farm.", type: "A" },
+  ];
+
+  it("keeps rrsets whose SeedDNSRecord exists, whatever its state", () => {
+    const keep = new Set([recordKey("silo.loom.farm.", "AAAA")]);
+    assert.deepEqual(planSweep(zone, keep), [{ name: "gone.loom.farm.", type: "AAAA" }]);
+  });
+
+  it("never touches untagged or bootstrap rrsets", () => {
+    const deleted = planSweep(zone, new Set()).map((r) => r.name);
+    assert.deepEqual(deleted, ["silo.loom.farm.", "gone.loom.farm."]);
+  });
+
+  it("lists only tagged rrsets as present", () => {
+    assert.deepEqual(
+      [...taggedKeys(zone)],
+      [recordKey("silo.loom.farm.", "AAAA"), recordKey("gone.loom.farm.", "AAAA")],
+    );
+  });
+
+  it("is Held when the blocked record is in pdns, Pending when not", () => {
+    assert.equal(blockedState(true, "Synced"), "Held");
+    assert.equal(blockedState(false, "Synced"), "Pending");
+    assert.equal(blockedState(false, undefined), "Pending");
+  });
+
+  it("falls back to the previous state when the zone couldn't be listed", () => {
+    assert.equal(blockedState(undefined, "Synced"), "Held");
+    assert.equal(blockedState(undefined, "Held"), "Held");
+    assert.equal(blockedState(undefined, "Pending"), "Pending");
+    assert.equal(blockedState(undefined, undefined), "Pending");
+  });
+
+  it("explains why a domainRef blocks publishing", () => {
+    assert.match(domainBlockedReason("loom.farm", "Degraded"), /Degraded/);
+    assert.match(domainBlockedReason("loom.farm", "Registered"), /phase: Registered/);
+    assert.match(domainBlockedReason("loom.farm", undefined), /no SeedDomain loom\.farm in this namespace/);
   });
 });

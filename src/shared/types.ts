@@ -213,6 +213,10 @@ export type SeedDomainPhase =
   | "Delegating"
   | "Delegated"
   | "ZoneReady"
+  // Was ZoneReady, a later check failed. The zone stays in pdns and its
+  // records are held; only the ZoneReady checks are retried.
+  | "Degraded"
+  // Failed before ever reaching ZoneReady; retried from Pending.
   | "Error";
 
 export interface SeedDomainSpec {
@@ -228,6 +232,12 @@ export interface SeedDomainStatus {
   zoneReady: boolean;
   registrarDomainId?: string;
   expiresAt?: string;
+  /** Set when the domain first reaches ZoneReady; decides Degraded vs Error. */
+  provisionedAt?: string;
+  /** Consecutive failures, for retry backoff. */
+  failures?: number;
+  /** Earliest time an Error/Degraded domain is retried. */
+  retryAt?: string;
   message: string;
   lastSyncedAt: string;
 }
@@ -256,7 +266,16 @@ export interface SeedDNSRecordSpec {
   domainRef?: { name: string };
 }
 
+/**
+ * Synced: published and current. Held: in pdns but can't be refreshed right
+ * now (domain degraded, no LB IP); left as is. Pending: not in pdns and can't
+ * be published yet. Error: never publishable (e.g. blacklisted name).
+ */
+export type SeedDNSRecordState = "Synced" | "Held" | "Pending" | "Error";
+
 export interface SeedDNSRecordStatus {
+  state: SeedDNSRecordState;
+  /** state === "Synced" (kept for older readers). */
   synced: boolean;
   resolvedRecords?: { content: string }[];
   message: string;
