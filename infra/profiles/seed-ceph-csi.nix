@@ -31,6 +31,7 @@ in {
   };
 
   sops.templates."ceph-csi-rbd-secret.json" = {
+    restartUnits = [ "seed-k8s-apply.service" ];
     content = csiRbd.secretManifestJSON;
   };
 

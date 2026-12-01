@@ -38,6 +38,7 @@
   };
 
   sops.templates."seed-acme-secret.json" = {
+    restartUnits = [ "seed-k8s-apply.service" ];
     content = config.seed.controller.acme._secretManifestJSON;
   };
 

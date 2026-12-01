@@ -20,6 +20,7 @@
   };
 
   sops.templates."seed-controller-secrets.json" = {
+    restartUnits = [ "seed-k8s-apply.service" ];
     content = builtins.toJSON {
       apiVersion = "v1";
       kind = "Secret";
@@ -37,7 +38,12 @@
 
   # BGP TCP-MD5 password for MetalLB's BGPPeers (passwordSecret). Lives in
   # metallb-system and never passes through the controller.
+  #
+  # restartUnits on every template fed to extraManifestPaths: seed-k8s-apply
+  # only restarts when manifest derivations change, so a rotated value alone
+  # would otherwise never reach the cluster.
   sops.templates."seed-bgp-secret.json" = {
+    restartUnits = [ "seed-k8s-apply.service" ];
     content = builtins.toJSON {
       apiVersion = "v1";
       kind = "Secret";
