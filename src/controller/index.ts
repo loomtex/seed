@@ -2017,8 +2017,8 @@ async function main(): Promise<void> {
   // Start DNS reconciler — watches SeedDNSRecord CRDs and syncs to pdns.
   // Replaces the old registerInstanceDNS polling + 60s periodic timer.
   if (pdnsApiKey && config.pdnsApiUrl) {
-    startDNSReconciler(kc, clients.core, clients.custom, config.pdnsApiUrl, pdnsApiKey, config.pdnsZone);
-    startDomainController(kc, clients.core, clients.custom, config.pdnsApiUrl, pdnsApiKey, config.namesiloApiKeyFile);
+    startDNSReconciler(kc, clients.core, clients.custom, config.pdnsApiUrl, pdnsApiKey, config.pdnsZone, config.instanceDomain);
+    startDomainController(kc, clients.core, clients.custom, config.pdnsApiUrl, pdnsApiKey, config.namesiloApiKeyFile, config.instanceDomain);
   }
 
   // From here on the controller is event-driven: webhooks, plant/replant and

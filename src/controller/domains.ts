@@ -26,6 +26,7 @@ import {
   changeNameServers,
   type NameSiloConfig,
 } from "./namesilo.js";
+import { domainClaimViolations } from "./dns-names.js";
 
 const CRD_GROUP = "seed.loom.farm";
 const CRD_VERSION = "v1alpha1";
@@ -378,6 +379,7 @@ export function startDomainController(
   pdnsApiUrl: string,
   pdnsApiKey: string,
   namesiloApiKeyFile: string,
+  instanceDomain: string,
 ): void {
   let namesiloConfig: NameSiloConfig | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -405,29 +407,27 @@ export function startDomainController(
         plural: CRD_PLURAL,
       }) as { items: SeedDomain[] };
 
-      // Build conflict map: domain name → oldest CRD (by creation timestamp).
-      // If two namespaces declare the same domain, only the first one wins.
-      const domainOwner = new Map<string, { ns: string; created: string }>();
-      for (const d of result.items) {
-        const dName = d.spec.name;
-        const dNs = d.metadata?.namespace ?? "";
-        const dCreated = String(d.metadata?.creationTimestamp ?? "");
-        const existing = domainOwner.get(dName);
-        if (!existing || dCreated < existing.created) {
-          domainOwner.set(dName, { ns: dNs, created: dCreated });
-        }
-      }
+      // Claims that overlap an older claim from another namespace (equal,
+      // ancestor or descendant), or the instance domain, don't proceed.
+      const violations = domainClaimViolations(
+        result.items.map((d) => ({
+          key: `${d.metadata?.namespace ?? ""}/${d.metadata?.name ?? ""}`,
+          namespace: d.metadata?.namespace ?? "",
+          domain: d.spec.name,
+          created: String(d.metadata?.creationTimestamp ?? ""),
+        })),
+        instanceDomain,
+      );
 
       for (const domain of result.items) {
         const name = domain.metadata?.name;
         const ns = domain.metadata?.namespace;
         if (!name || !ns) continue;
 
-        // Conflict check: reject if another namespace owns this domain
-        const owner = domainOwner.get(domain.spec.name);
-        if (owner && owner.ns !== ns) {
+        // Conflict check: reject overlapping or reserved claims
+        const errMsg = violations.get(`${ns}/${name}`);
+        if (errMsg) {
           const prev = domain.status;
-          const errMsg = `domain ${domain.spec.name} is already claimed by namespace ${owner.ns}`;
           if (prev?.phase !== "Error" || prev?.message !== errMsg) {
             try {
               const existing = await custom.getNamespacedCustomObject({

@@ -19,6 +19,7 @@
 import * as k8s from "@kubernetes/client-node";
 import { log, stableStringify } from "../shared/kube.js";
 import { readFile } from "node:fs/promises";
+import { recordNameViolation } from "./dns-names.js";
 import type { SeedDNSRecord, SeedDNSRecordState, SeedDNSRecordStatus, SeedDomain } from "../shared/types.js";
 
 const CRD_GROUP = "seed.loom.farm";
@@ -159,6 +160,7 @@ export function startDNSReconciler(
   pdnsApiUrl: string,
   pdnsApiKey: string,
   pdnsZone: string,
+  instanceDomain: string,
 ): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -224,6 +226,28 @@ export function startDNSReconciler(
               state: "Error",
               synced: false,
               message: `blacklisted domain: ${record.spec.name} — internal domains cannot have external DNS records`,
+              lastSyncedAt: record.status?.lastSyncedAt || "",
+            },
+          });
+          continue;
+        }
+
+        // Ownership: a namespace may only publish under its own instance
+        // subtree or a domain it declares. Violations are never published
+        // and not protected from the sweep.
+        const violation = recordNameViolation(
+          record.spec.name,
+          record.metadata?.namespace ?? "",
+          record.spec.domainRef?.name,
+          instanceDomain,
+        );
+        if (violation) {
+          statusUpdates.push({
+            record,
+            status: {
+              state: "Error",
+              synced: false,
+              message: `not allowed: ${violation}`,
               lastSyncedAt: record.status?.lastSyncedAt || "",
             },
           });
