@@ -34,6 +34,7 @@
     };
     registrar.apiKeyFile = "/etc/seed/secrets/namesilo-api-key";
     acme.accountKey = config.sops.placeholder."seed/controller/acme-account-key";
+    bgp.passwordSecret = "seed-bgp-password";
   };
 
   sops.templates."seed-acme-secret.json" = {
@@ -43,6 +44,11 @@
   seed.k8s.services.seed-controller.extraManifestPaths = [
     config.sops.templates."seed-controller-secrets.json".path
     config.sops.templates."seed-acme-secret.json".path
+  ];
+
+  # Applied with MetalLB, which creates the metallb-system namespace
+  seed.k8s.services.metallb.extraManifestPaths = [
+    config.sops.templates."seed-bgp-secret.json".path
   ];
 
   networking.firewall = {

@@ -13,7 +13,8 @@ interface BGPConfig {
   peerASN: number;
   peerAddress: string;
   peerAddressIPv6: string;
-  password: string;
+  /** basic-auth Secret in metallb-system holding the TCP-MD5 password. */
+  passwordSecret: string;
 }
 
 /** Read BGP config from env vars. Returns null if BGP is not configured. */
@@ -27,7 +28,7 @@ export function readBGPConfig(): BGPConfig | null {
     peerASN: parseInt(peerASN, 10),
     peerAddress: process.env["SEED_BGP_PEER_ADDRESS"] || "169.254.1.1",
     peerAddressIPv6: process.env["SEED_BGP_PEER_ADDRESS_IPV6"] || "2001:19f0:ffff::1",
-    password: process.env["SEED_BGP_PASSWORD"] || "",
+    passwordSecret: process.env["SEED_BGP_PASSWORD_SECRET"] || "",
   };
 }
 
@@ -136,7 +137,9 @@ async function configureBGP(
         peerASN: bgp.peerASN,
         peerAddress: bgp.peerAddress,
         ebgpMultiHop: true,
-        ...(bgp.password ? { password: bgp.password } : {}),
+        ...(bgp.passwordSecret
+          ? { passwordSecret: { name: bgp.passwordSecret, namespace: METALLB_NAMESPACE } }
+          : {}),
       },
     };
 
@@ -170,7 +173,9 @@ async function configureBGP(
         peerASN: bgp.peerASN,
         peerAddress: bgp.peerAddressIPv6,
         ebgpMultiHop: true,
-        ...(bgp.password ? { password: bgp.password } : {}),
+        ...(bgp.passwordSecret
+          ? { passwordSecret: { name: bgp.passwordSecret, namespace: METALLB_NAMESPACE } }
+          : {}),
       },
     };
 

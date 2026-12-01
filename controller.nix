@@ -597,7 +597,7 @@ let
               { name = "SEED_BGP_PEER_ASN"; value = toString cfg.bgp.peerASN; }
               { name = "SEED_BGP_PEER_ADDRESS"; value = cfg.bgp.peerAddress; }
               { name = "SEED_BGP_PEER_ADDRESS_IPV6"; value = cfg.bgp.peerAddressIPv6; }
-              { name = "SEED_BGP_PASSWORD"; value = cfg.bgp.password; }
+              { name = "SEED_BGP_PASSWORD_SECRET"; value = cfg.bgp.passwordSecret; }
             ] ++ lib.optional (cfg.dns.apiUrl != "") {
               name = "SEED_PDNS_API_URL"; value = cfg.dns.apiUrl;
             } ++ lib.optional (cfg.dns.apiKeyFile != "") {
@@ -888,6 +888,8 @@ in {
   imports = [
     (lib.mkRemovedOptionModule [ "seed" "controller" "shimSwtpm" ]
       "All TPM instances use shim-owned swtpm now; remove seed.controller.shimSwtpm.")
+    (lib.mkRemovedOptionModule [ "seed" "controller" "bgp" "password" ]
+      "The password ended up in the nix store and the controller env; put it in a basic-auth Secret in metallb-system and set seed.controller.bgp.passwordSecret.")
   ];
 
   options.seed.controller = {
@@ -937,10 +939,13 @@ in {
         description = "IPv6 BGP peer address (upstream router).";
       };
 
-      password = lib.mkOption {
+      passwordSecret = lib.mkOption {
         type = lib.types.str;
         default = "";
-        description = "BGP TCP MD5 authentication password.";
+        description = ''
+          Name of a `kubernetes.io/basic-auth` Secret in metallb-system whose
+          `password` key is the BGP TCP-MD5 password. Empty = no password.
+        '';
       };
 
       sourceAddress = lib.mkOption {

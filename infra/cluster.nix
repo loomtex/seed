@@ -12,7 +12,6 @@
     bgp = {
       myASN = 4288000272;     # Vultr-assigned account ASN
       peerASN = 20473;        # Vultr public ASN (AS20473) — required for bare metal (64515 is VMs only)
-      password = "V6kyAKcCav5byJ08";
     };
 
     ceph.fsid = "58ec6b96-5df6-49f2-86c3-182501b0602d";

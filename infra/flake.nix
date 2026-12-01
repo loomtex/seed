@@ -105,7 +105,6 @@
             enable = true;
             myASN = cluster.bgp.myASN;
             peerASN = cluster.bgp.peerASN;
-            password = cluster.bgp.password;
           };
         }
       ];
