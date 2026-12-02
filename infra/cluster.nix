@@ -6,6 +6,10 @@
     region = "atl";
     timeZone = "America/Denver";
     vpc.subnet = "10.0.0.0/24";
+    # VPC interface MTU on the k3s nodes (seed.vpcMtu). Vultr carries up to
+    # 8950; raise it on all nodes together (see seed.vpcMtu's description).
+    # puncher and stake stay at 1450: they only speak TCP to the nodes.
+    vpc.mtu = 1450;
     reservedIpv4 = "96.30.193.227";
     reservedIpv6 = "2001:19f0:5400:20a7::/64";
 

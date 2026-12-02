@@ -107,8 +107,9 @@ for seed-managed pods:
 3. **Port.** Allocate a listen port from a per-node range and open it in the
    node firewall (VPC interface, cluster subnet only).
 4. **MTU.** Lower the pod's veth MTU so the guest fits inside WireGuard over
-   the VPC. The VPC NIC is 1450, so 1390 over IPv4, 1370 if the endpoints
-   are IPv6. Kata copies the veth MTU into the VM. **Set `wgt0` to the same
+   the VPC: the VPC MTU (`seed.vpcMtu`) minus 60 over IPv4, minus 80 if the
+   endpoints are IPv6. At the old 1450 that's 1390 / 1370; at Vultr's
+   jumbo maximum of 8950 it's 8890 / 8870 (see [Jumbo frames](#jumbo-frames)). Kata copies the veth MTU into the VM. **Set `wgt0` to the same
    MTU.** WireGuard pads each packet to a multiple of 16 bytes, up to the
    interface MTU; at its default of 1420, a full 1390-byte packet pads to
    1392 and the outer packet is 1452 bytes, two over the VPC, so every
@@ -248,8 +249,9 @@ mesh reaches 76–94% of plain WireGuard; the rest is the extra hop
 
 **What follows for the design:**
 
-- **Per pair:** about 3–4 Gbit/s on this hardware. Enough for typical
-  instance traffic; bulk transfers between two instances will notice.
+- **Per pair:** about 3–4 Gbit/s on this hardware at a 1390 MTU.
+  Superseded: with jumbo frames a pair fills the 10 Gbit/s VPC (see
+  [Jumbo frames](#jumbo-frames)).
 - **Per node: requires UDP port hashing.** `ixgbe` hashes UDP on IP
   addresses only by default, so every pair between two nodes shares one
   queue and one core. Hashing on ports too
@@ -259,6 +261,58 @@ mesh reaches 76–94% of plain WireGuard; the rest is the extra hop
 - **Same-node pairs aren't tunneled** (see peering above).
 - **Four streams on one pair** still overrun that pair's receive core, and
   WireGuard drops internally until TCP backs off.
+
+### Jumbo frames
+
+**Measured 2026-12-01, seed-atl1-2 → seed-atl1-3.** Vultr's VPC carries IP
+packets up to **8950 bytes**, over IPv4 and IPv6. 8951 is dropped silently,
+with no ICMP back. 8950 is 9000 minus VXLAN's 50 bytes: the VPC is itself a
+VXLAN overlay on a 9000-byte fabric, and its advertised 1450 just leaves room
+for a 1500-byte network. The `ixgbe` NICs accept up to 9710.
+
+Throughput, host-to-host WireGuard over the VPC (one pair, iperf3, 10 s
+runs, two each):
+
+| | VPC 1450 / wg 1390 | VPC 8950 / wg 8890 |
+|---|---|---|
+| Plain VPC, 1 stream | 9.39 Gbit/s | 9.90 Gbit/s |
+| WireGuard, 1 stream | 5.6 Gbit/s | **9.83 Gbit/s**, 0 retransmits |
+| WireGuard, 4 streams | 5.6 Gbit/s, ~1,450 retransmits | 9.83 Gbit/s, 0 retransmits |
+| Busiest receive core | 97–98% softirq (the limit) | 32–36% |
+| Sender, all cores | 19% busy | 14% busy |
+
+At 1390 one receive core saturates; at 8890 the link runs out first, with
+that core two-thirds idle. The receive cost is per packet, and jumbo frames
+carry about 6× more data per packet, so a pair's ceiling on one core is
+roughly 30 Gbit/s (extrapolated, not measured). The 1390 baseline is higher
+than November's 4.1 Gbit/s, likely from the 26.05 kernel; both columns ran
+on the same kernel.
+
+**Consequences:**
+
+- **The underlay MTU is a cluster setting.** `cluster.nix` `vpc.mtu` →
+  `seed.vpcMtu` on every k3s node (puncher and stake stay at 1450; they only
+  speak TCP to the nodes, and TCP's MSS covers the difference). flannel
+  takes its VXLAN MTU from the interface (minus 50, minus 70 for
+  `flannel-v6.1`) when k3s starts; pods take theirs from flannel's
+  `subnet.env` when they are created.
+- **Never mixed for UDP.** A node whose flannel MTU is jumbo sends large
+  VXLAN packets that a peer still at 1450 drops. Rollout order: raise the
+  NIC MTU on every node first (safe alone: TCP negotiates down, flannel
+  keeps its MTU until k3s restarts), then deploy the config, then restart
+  k3s one node at a time. Existing pods keep their MTU until they're
+  recreated.
+- **Internet traffic stays at 1500.** Instance VMs with a jumbo MTU reach
+  the internet through the node's 1500-byte public NIC: TCP negotiates
+  its segment size in the handshake, and the node, as the first router,
+  sends ICMP "fragmentation needed" (RELATED, so netpol passes it) for
+  anything else.
+- **Owned racks:** on our own switches there's no overlay underneath, so the
+  underlay can be 9000+ end to end (switches, bond, NICs). With redundant
+  100 Gbit links, jumbo frames are what lets a pair go beyond ~6 Gbit/s at
+  all; aggregate throughput then needs UDP port hashing on the NIC and
+  `layer3+4` hashing on the bond, and enough cores (AVX-512 helps ChaCha20)
+  for encryption at that rate.
 
 ---
 
@@ -365,8 +419,10 @@ throughput (see [Performance](#performance)).
 
 1. **Port range size.** One port per mesh pod per node; the prototype used
    100 (51900–51999). Size it from the per-node pod limit.
-2. **Per-pair ceiling.** About 3–4 Gbit/s on this hardware. If two instances
-   ever need more, options include more than one WireGuard interface per pod,
+2. **Per-pair ceiling.** About 3–4 Gbit/s on this hardware at 1390; line
+   rate (9.8 Gbit/s) with jumbo frames, roughly 30 Gbit/s per receive core.
+   If two instances ever need more, options include more than one WireGuard
+   interface per pod,
    with flows hashed across them. Not needed until a workload asks.
 3. **Throughput on real workloads.** The numbers above are iperf3 on idle
    nodes. Measure a busy node with many pairs once port hashing is applied.
@@ -379,7 +435,7 @@ throughput (see [Performance](#performance)).
 
 ## Phasing
 
-1. **Mesh.** `mycorrhizal` CNI plugin; host-agent data path, publishing and
+1. **Mesh.** Jumbo underlay (`seed.vpcMtu`, done first); `mycorrhizal` CNI plugin; host-agent data path, publishing and
    peering; readiness gate; source validation and cross-node enforcement;
    UDP port hashing on the VPC NIC. Within-namespace only, matching today's
    policy.

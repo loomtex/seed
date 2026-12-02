@@ -73,6 +73,7 @@
           networking.hostName = name;
           sops.defaultSopsFile = ./secrets/${name}.yaml;
           time.timeZone = cluster.timeZone;
+          seed.vpcMtu = cluster.vpc.mtu or 1450;
         }
         # Static node IPs from cluster inventory
         (lib.mkIf ((node.vpcIpv6 or "") != "") {

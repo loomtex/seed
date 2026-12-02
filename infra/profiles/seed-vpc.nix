@@ -37,6 +37,23 @@ in {
     description = "Name of the VPC NIC. When set with IPv6, forces flannel VXLAN to use this interface.";
   };
 
+  options.seed.vpcMtu = lib.mkOption {
+    type = lib.types.ints.between 1280 8950;
+    default = 1450;
+    description = ''
+      MTU of the VPC interface (runtime and initrd). flannel derives its
+      VXLAN MTU from it (minus 50) when k3s starts, and the WireGuard mesh
+      will derive the pod/wgt0 MTU from it (minus 60 over IPv4, 80 over IPv6).
+
+      Vultr's VPC carries IP packets up to 8950 bytes (measured 2026-12-01,
+      ATL); anything larger is dropped with no ICMP. Set it per cluster in
+      cluster.nix (`vpc.mtu`). Every k3s node must use the same value:
+      raising it on one node while a peer is still lower blackholes that
+      node's large VXLAN packets. See docs/instance-keys-and-transport.md,
+      "Jumbo frames", for the rollout.
+    '';
+  };
+
   config = lib.mkIf (cfg.vpcAddress != null) (lib.mkMerge [
   # Force flannel VXLAN to use the VPC NIC so IPv6 tunnels go over VPC
   # instead of public addresses. Without this, flannel auto-detects the
@@ -85,9 +102,9 @@ in {
           ${lib.optionalString (cfg.vpcIpv6 != null) ''
             ip -6 addr add ${cfg.vpcIpv6}/64 dev "$name" 2>/dev/null || true
           ''}
-          ip link set dev "$name" mtu 1450
+          ip link set dev "$name" mtu ${toString cfg.vpcMtu}
           ip link set dev "$name" up
-          echo "Configured VPC: $name = ${cfg.vpcAddress}/24${lib.optionalString (cfg.vpcIpv6 != null) " + ${cfg.vpcIpv6}/64"} (mtu 1450)"
+          echo "Configured VPC: $name = ${cfg.vpcAddress}/24${lib.optionalString (cfg.vpcIpv6 != null) " + ${cfg.vpcIpv6}/64"} (mtu ${toString cfg.vpcMtu})"
           exit 0
         done
 
@@ -103,7 +120,7 @@ in {
       matchConfig.Name = "enp* !${cfg.vpcPublicNic}";
       address = [ "${cfg.vpcAddress}/24" ]
         ++ lib.optionals (cfg.vpcIpv6 != null) [ "${cfg.vpcIpv6}/64" ];
-      linkConfig.MTUBytes = "1450";
+      linkConfig.MTUBytes = toString cfg.vpcMtu;
       networkConfig.DHCP = "no";
     };
 
