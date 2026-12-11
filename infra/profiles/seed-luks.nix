@@ -11,8 +11,8 @@
 { config, lib, pkgs, ... }:
 
 {
-  # Systemd-based initrd (required for clevis, better SSH support)
-  boot.initrd.systemd.enable = true;
+  # The initrd is systemd-based (the only kind since NixOS 26.11), which
+  # clevis and the initrd SSH/network config below rely on.
 
   # Clevis + jose available on system for binding/debugging
   environment.systemPackages = [ pkgs.clevis pkgs.jose ];

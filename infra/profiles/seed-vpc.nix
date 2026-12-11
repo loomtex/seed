@@ -114,7 +114,7 @@ in {
     };
 
     # --- Initrd: static VPC config for LUKS/Clevis Tang unlock ---
-    # Only effective when boot.initrd.systemd.enable = true (set by seed-luks.nix).
+    # systemd-networkd in the (systemd) initrd.
     # Uses systemd-networkd match: any enp* device except the primary NIC.
     boot.initrd.systemd.network.networks."20-vpc" = {
       matchConfig.Name = "enp* !${cfg.vpcPublicNic}";

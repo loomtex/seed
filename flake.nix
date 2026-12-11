@@ -2,7 +2,7 @@
   description = "The Vercel for Nix derivations — VM-isolated compute on k3s + Kata Containers";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
     # age + age-plugin-tpm are held here, see overlays.default.
     nixpkgs-26-05.url = "github:nixos/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f";
     nix-snapshotter = {
