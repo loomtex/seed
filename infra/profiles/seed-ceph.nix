@@ -300,11 +300,17 @@ in {
       # Create filesystem (idempotent)
       ${ceph.out}/bin/ceph -k ${adminKeyring} fs new seed-fs cephfs-metadata cephfs-data 2>/dev/null || true
 
-      # Create/update client auth for host mount
-      ${ceph.out}/bin/ceph -k ${adminKeyring} auth get-or-create client.cephfs \
-        mon 'allow r' \
-        osd 'allow rw pool=cephfs-metadata, allow rw pool=cephfs-data' \
-        mds 'allow rw'
+      # Create client auth for host mount, only if missing. client.cephfs is an
+      # aes key (kernel clients need Linux >= 7.0 for aes256k), and Tentacle
+      # with mon_auth_allow_insecure_key=false rejects get-or-create on it even
+      # when the entity already exists, which failed this unit on every boot
+      # and left CephFS (TPM state) unmounted cluster-wide.
+      if ! ${ceph.out}/bin/ceph -k ${adminKeyring} auth get client.cephfs >/dev/null 2>&1; then
+        ${ceph.out}/bin/ceph -k ${adminKeyring} auth get-or-create client.cephfs \
+          mon 'allow r' \
+          osd 'allow rw pool=cephfs-metadata, allow rw pool=cephfs-data' \
+          mds 'allow rw'
+      fi
 
       # Get client key for kernel mount
       CEPHFS_SECRET=$(${ceph.out}/bin/ceph -k ${adminKeyring} auth get-key client.cephfs)
