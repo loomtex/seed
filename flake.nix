@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    # age + age-plugin-tpm are held here, see overlays.default.
+    nixpkgs-26-05.url = "github:nixos/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f";
     nix-snapshotter = {
       url = "github:joshperry/nix-snapshotter/k3s-1.35-support";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -13,7 +15,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, nix-snapshotter, sops-nix, ... }:
+  outputs = { self, nixpkgs, nixpkgs-26-05, nix-snapshotter, sops-nix, ... }:
   let
     system = "x86_64-linux";
     pkgs = import nixpkgs {
@@ -29,7 +31,12 @@
     mkSeed = import ./lib/mkSeed.nix { inherit mkInstance mkImage; };
   in {
     # Overlay: patch kata-runtime for nix-snapshotter + CLH paths + TPM kernel
-    overlays.default = final: prev: {
+    overlays.default = final: prev:
+    let
+      pinned = import nixpkgs-26-05 {
+        system = final.stdenv.hostPlatform.system;
+      };
+    in {
       # Custom guest kernel: kata's minimal config + TPM 2.0 CRB support
       # Upstream kata-images ships without CONFIG_TCG_TPM — we rebuild
       # the guest vmlinux from the same config with TPM options enabled.
@@ -155,6 +162,16 @@
           ./patches/swtpm-seed-backend.patch
         ];
       });
+
+      # Held on nixos-26.05 (age 1.3.x, age-plugin-tpm 1.0.1), what every
+      # node and guest ran before 26.11. age 1.4 encrypts to the plugin's
+      # native age1tag1 recipients (`age-plugin-tpm -y`) with a p256tagv2
+      # stanza that 1.0.1 can't decrypt (Foxboron/age-plugin-tpm#51; 26.11
+      # marks the plugin broken). tpm-backfill encrypts to `-y`, and the
+      # plugin's own round-trip test fails on 26.11. Move both together
+      # once a plugin release with p256tagv2 support (#52) is in nixpkgs.
+      age = pinned.age;
+      age-plugin-tpm = pinned.age-plugin-tpm;
 
       # Zitadel v4 — nixpkgs is stuck on v2.71.7
       zitadel = final.callPackage ./pkgs/zitadel/package.nix {};
