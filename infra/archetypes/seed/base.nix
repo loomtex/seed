@@ -21,6 +21,13 @@
     secrets."seed/k3s-token" = {};
   };
 
+  # Latest stable 7.x kernel. Linux >= 7.0 lets the kernel Ceph clients
+  # (CephFS mount, krbd) use aes256k keys, so client.cephfs and client.k8s
+  # can leave aes and Ceph can stop allowing insecure key types. Pinned to
+  # a series rather than linuxPackages_latest so a major kernel bump is a
+  # deliberate change (it reboots every node).
+  boot.kernelPackages = pkgs.linuxPackages_7_3;
+
   # Allow ada to push closures for remote deploys
   nix.settings.trusted-users = [ "root" "ada" ];
 
