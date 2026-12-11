@@ -37,11 +37,11 @@
       # tools/packaging/kernel/kata_config_version).
       kata-guest-kernel-tpm = final.stdenv.mkDerivation {
         pname = "kata-guest-kernel-tpm";
-        version = "6.18.15";
+        version = "6.18.35";
 
         src = final.fetchurl {
-          url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.15.tar.xz";
-          hash = "sha256-fHFiFsPEE07Q3mkZVwHmd1d7vN05efMxwYKs0Gvy8XA=";
+          url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.35.tar.xz";
+          hash = "sha256-94YCkyIZEl4hHF9b/YTtz9TsXOiPyUT4JIQT9mW+8jY=";
         };
 
         nativeBuildInputs = with final; [
@@ -52,7 +52,7 @@
           runHook preConfigure
 
           # Start from kata's minimal guest kernel config
-          cp ${prev.kata-runtime.passthru.kata-images}/share/kata-containers/config-6.18.15-189 .config
+          cp ${prev.kata-runtime.passthru.kata-images}/share/kata-containers/config-6.18.35-197 .config
           chmod +w .config
 
           # Enable TPM 2.0 support (CRB interface for CLH/swtpm)

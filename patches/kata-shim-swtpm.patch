@@ -27,10 +27,10 @@ index 70d6caa08..6dc91e9e7 100644
  # By default clh VMM run as root. When this is set to true, clh VMM process runs as
  # a non-root random user. See documentation for the limitations of this mode.
 diff --git a/pkg/katautils/config.go b/pkg/katautils/config.go
-index b42d611b2..c73fded68 100644
+index 4010d22bb..fb7bba955 100644
 --- a/pkg/katautils/config.go
 +++ b/pkg/katautils/config.go
-@@ -113,6 +113,10 @@ type hypervisor struct {
+@@ -112,6 +112,10 @@ type hypervisor struct {
  	SnpGuestPolicy                 *uint64                   `toml:"snp_guest_policy"`
  	MeasurementAlgo                string                    `toml:"measurement_algo"`
  	TpmSocket                      string                    `toml:"tpm_socket"`
@@ -41,7 +41,7 @@ index b42d611b2..c73fded68 100644
  	HypervisorPathList             []string                  `toml:"valid_hypervisor_paths"`
  	JailerPathList                 []string                  `toml:"valid_jailer_paths"`
  	VirtioFSDaemonList             []string                  `toml:"valid_virtio_fs_daemon_paths"`
-@@ -753,6 +757,20 @@ func (h hypervisor) getNetRateLimiterOpsOneTimeBurst() int64 {
+@@ -752,6 +756,20 @@ func (h hypervisor) getNetRateLimiterOpsOneTimeBurst() int64 {
  	return h.NetRateLimiterOpsOneTimeBurst
  }
  
@@ -157,10 +157,10 @@ index 000000000..7e1aa9096
 +	}
 +}
 diff --git a/pkg/oci/utils.go b/pkg/oci/utils.go
-index 2b169eff6..13cfe3676 100644
+index 50f2f0184..0104deebf 100644
 --- a/pkg/oci/utils.go
 +++ b/pkg/oci/utils.go
-@@ -608,6 +608,44 @@ func addHypervisorConfigOverrides(ocispec specs.Spec, config *vc.SandboxConfig,
+@@ -679,6 +679,44 @@ func addHypervisorConfigOverrides(ocispec specs.Spec, config *vc.SandboxConfig,
  		}
  	}
  
@@ -206,10 +206,10 @@ index 2b169eff6..13cfe3676 100644
  }
  
 diff --git a/virtcontainers/clh.go b/virtcontainers/clh.go
-index 8b8c776ba..bfdc2f64b 100644
+index d6cd74eb1..cf387c1e3 100644
 --- a/virtcontainers/clh.go
 +++ b/virtcontainers/clh.go
-@@ -266,6 +266,7 @@ func (s *CloudHypervisorState) reset() {
+@@ -293,6 +293,7 @@ func (s *CloudHypervisorState) reset() {
  type cloudHypervisor struct {
  	console         console.Console
  	virtiofsDaemon  VirtiofsDaemon
@@ -217,7 +217,7 @@ index 8b8c776ba..bfdc2f64b 100644
  	APIClient       clhClient
  	ctx             context.Context
  	id              string
-@@ -609,7 +610,19 @@ func (clh *cloudHypervisor) CreateVM(ctx context.Context, id string, network Net
+@@ -685,7 +686,19 @@ func (clh *cloudHypervisor) CreateVM(ctx context.Context, id string, network Net
  	clh.vmconfig.Rng.SetIommu(clh.config.IOMMU)
  
  	// vTPM: pass swtpm socket to CLH for TPM 2.0 CRB device in guest
@@ -238,7 +238,7 @@ index 8b8c776ba..bfdc2f64b 100644
  		clh.vmconfig.Tpm = chclient.NewTpmConfig(clh.config.TpmSocket)
  	}
  
-@@ -748,6 +761,21 @@ func (clh *cloudHypervisor) StartVM(ctx context.Context, timeout int) error {
+@@ -933,6 +946,21 @@ func (clh *cloudHypervisor) StartVM(ctx context.Context, timeout int) error {
  		defer selinux.SetExecLabel("")
  	}
  
@@ -260,13 +260,38 @@ index 8b8c776ba..bfdc2f64b 100644
  	err = clh.setupVirtiofsDaemon(ctx)
  	if err != nil {
  		return err
-@@ -776,10 +804,18 @@ func (clh *cloudHypervisor) StartVM(ctx context.Context, timeout int) error {
- 	ctx, cancel := context.WithTimeout(ctx, bootTimeout*time.Second)
- 	defer cancel()
+@@ -969,31 +997,39 @@ func (clh *cloudHypervisor) StartVM(ctx context.Context, timeout int) error {
+ 		// Copy config.json from template to VM directory
+ 		srcConfig := filepath.Join(snapshotDir, "config.json")
+ 		dstConfig := filepath.Join(vmPath, "config.json")
+-		if err := clh.copyFile(srcConfig, dstConfig); err != nil {
++		if err = clh.copyFile(srcConfig, dstConfig); err != nil {
+ 			return fmt.Errorf("failed to copy config.json: %v", err)
+ 		}
  
--	if err := clh.bootVM(ctx); err != nil {
-+	if err = clh.bootVM(ctx); err != nil {
- 		return err
+ 		// Copy state.json from template to VM directory
+ 		srcState := filepath.Join(snapshotDir, "state.json")
+ 		dstState := filepath.Join(vmPath, "state.json")
+-		if err := clh.copyFile(srcState, dstState); err != nil {
++		if err = clh.copyFile(srcState, dstState); err != nil {
+ 			return fmt.Errorf("failed to copy state.json: %v", err)
+ 		}
+ 
+ 		// Update vsock socket path in the copied config.json
+-		if err := clh.updateVsockSocketPath(dstConfig, clh.id); err != nil {
++		if err = clh.updateVsockSocketPath(dstConfig, clh.id); err != nil {
+ 			return fmt.Errorf("failed to update vsock socket path: %v", err)
+ 		}
+ 
+-		if err := clh.restoreVM(ctx); err != nil {
++		if err = clh.restoreVM(ctx); err != nil {
+ 			return err
+ 		}
+ 	} else {
+-		if err := clh.bootVM(ctx); err != nil {
++		if err = clh.bootVM(ctx); err != nil {
+ 			return err
+ 		}
  	}
  
 +	if clh.swtpm != nil {
@@ -280,7 +305,7 @@ index 8b8c776ba..bfdc2f64b 100644
  	clh.state.state = clhReady
  	return nil
  }
-@@ -1434,6 +1470,19 @@ func (clh *cloudHypervisor) terminate(ctx context.Context, waitOnly bool) (err e
+@@ -1741,6 +1777,19 @@ func (clh *cloudHypervisor) terminate(ctx context.Context, waitOnly bool) (err e
  		}
  	}()
  
@@ -301,10 +326,10 @@ index 8b8c776ba..bfdc2f64b 100644
  
  	if pidRunning && !waitOnly {
 diff --git a/virtcontainers/hypervisor.go b/virtcontainers/hypervisor.go
-index a989a8dcf..e63664ec3 100644
+index 06d5c5ede..2159af949 100644
 --- a/virtcontainers/hypervisor.go
 +++ b/virtcontainers/hypervisor.go
-@@ -560,6 +560,17 @@ type HypervisorConfig struct {
+@@ -557,6 +557,17 @@ type HypervisorConfig struct {
  	// TpmSocket is the path to the swtpm socket for vTPM device passthrough via CLH
  	TpmSocket string
  
@@ -323,7 +348,7 @@ index a989a8dcf..e63664ec3 100644
  	// VMid is "" if the hypervisor is not created by the factory.
  	VMid string
 diff --git a/virtcontainers/pkg/annotations/annotations.go b/virtcontainers/pkg/annotations/annotations.go
-index adecfb62c..66b302dc6 100644
+index f10b82332..69163695e 100644
 --- a/virtcontainers/pkg/annotations/annotations.go
 +++ b/virtcontainers/pkg/annotations/annotations.go
 @@ -182,6 +182,13 @@ const (

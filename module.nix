@@ -26,8 +26,11 @@ let
   # one fails evaluation instead of silently dropping VM sizing.
   kataConfigUpstream = builtins.readFile "${pkgs.kata-runtime}/share/defaults/kata-containers/${hypervisorConfigFile}";
   kataConfigEdits = [
-    { from = ''enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params"]'';
-      to = ''enable_annotations = ["enable_iommu", "virtio_fs_extra_args", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory", "default_maxvcpus", "default_maxmemory", "tpm_socket"]''; }
+    # kata 3.32 dropped virtio_fs_extra_args from the default (c945d2701:
+    # it passes arbitrary virtiofsd arguments). Seed doesn't use it, so it
+    # stays off.
+    { from = ''enable_annotations = ["enable_iommu", "kernel_params", "kernel_verity_params"]'';
+      to = ''enable_annotations = ["enable_iommu", "kernel_params", "kernel_verity_params", "default_vcpus", "default_memory", "default_maxvcpus", "default_maxmemory", "tpm_socket"]''; }
     { from = ''#swtpm_sentinel_path = "/var/lib/seed-controller/tpm/.seed-fs"'';
       to = ''swtpm_sentinel_path = "${cfg.tpm.sentinelPath}"''; }
     { from = ''#swtpm_expected_fsid = ""'';
