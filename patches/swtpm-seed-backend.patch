@@ -17,7 +17,7 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
 
 --- a/src/swtpm/Makefile.am
 +++ b/src/swtpm/Makefile.am
-@@ -59,6 +59,7 @@
+@@ -62,6 +62,7 @@
  	swtpm_nvstore.c \
  	swtpm_nvstore_dir.c \
  	swtpm_nvstore_linear.c \
@@ -25,10 +25,9 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
  	swtpm_nvstore_linear_file.c \
  	tlv.c \
  	tpmlib.c \
-
 --- a/src/swtpm/swtpm_nvstore.h
 +++ b/src/swtpm/swtpm_nvstore.h
-@@ -135,6 +135,7 @@
+@@ -141,6 +141,7 @@
  /* backend interfaces */
  extern struct nvram_backend_ops nvram_dir_ops;
  extern struct nvram_backend_ops nvram_linear_ops;
@@ -36,7 +35,6 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
  
  
  int SWTPM_NVRAM_PrintJson(void);
-
 --- a/src/swtpm/swtpm_nvstore.c
 +++ b/src/swtpm/swtpm_nvstore.c
 @@ -187,6 +187,8 @@
@@ -48,10 +46,9 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
      } else {
          logprintf(STDERR_FILENO,
                    "SWTPM_NVRAM_Init: Unsupported backend.\n");
-
 --- /dev/null
 +++ b/src/swtpm/swtpm_nvstore_seed.c
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,495 @@
 +/*
 + * swtpm_nvstore_seed.c — Split-path NVRAM backend for multi-host TPM.
 + *
@@ -314,12 +311,44 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
 +    return rc;
 +}
 +
++/*
++ * seed_fsync: fsync(2), retrying on EINTR. With --tpmstate ...,fsync=on
++ * (do_fsync), StoreData syncs the temp file before the rename and the
++ * directory after it, like swtpm's dir backend.
++ */
++static int
++seed_fsync(int fd)
++{
++    int n;
++
++    do {
++        n = fsync(fd);
++    } while (n < 0 && errno == EINTR);
++
++    return n;
++}
++
++static int
++seed_fsync_dir(const char *dir)
++{
++    int dir_fd, n;
++
++    dir_fd = open(dir, O_RDONLY | O_DIRECTORY);
++    if (dir_fd < 0)
++        return -1;
++    n = seed_fsync(dir_fd);
++    close(dir_fd);
++
++    return n;
++}
++
 +static TPM_RESULT
 +SWTPM_NVRAM_StoreData_Seed(unsigned char *filedata,
 +                           uint32_t filedata_length,
 +                           uint32_t tpm_number,
 +                           const char *name,
-+                           const char *uri __attribute__((unused)))
++                           const char *uri __attribute__((unused)),
++                           TPM_BOOL do_fsync)
 +{
 +    TPM_RESULT rc = 0;
 +    int fd = -1;
@@ -396,6 +425,13 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
 +        }
 +    }
 +
++    if (rc == 0 && do_fsync && seed_fsync(fd) < 0) {
++        logprintf(STDERR_FILENO,
++                  "SWTPM_NVRAM_StoreData_Seed: fsync %s failed: %s\n",
++                  tmpfile, strerror(errno));
++        rc = TPM_FAIL;
++    }
++
 +    if (fd >= 0) {
 +        irc = close(fd);
 +        if (irc != 0 && rc == 0)
@@ -411,6 +447,13 @@ Create opt-in: SWTPM_SEED_ALLOW_CREATE=1
 +                      strerror(errno));
 +            rc = TPM_FAIL;
 +        }
++    }
++
++    if (rc == 0 && do_fsync && seed_fsync_dir(dir) < 0) {
++        logprintf(STDERR_FILENO,
++                  "SWTPM_NVRAM_StoreData_Seed: fsync of %s failed: %s\n",
++                  dir, strerror(errno));
++        rc = TPM_FAIL;
 +    }
 +
 +    if (rc != 0 && fd >= 0)
