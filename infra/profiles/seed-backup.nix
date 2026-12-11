@@ -88,6 +88,15 @@ let
     backup_cephfs() {
       local fs_name="$1" mount_path="$2"
 
+      # An unmounted CephFS leaves an empty directory, and tarring that
+      # uploaded empty backups nightly from 2026-12-02 to 12-11 while 7-day
+      # retention pruned the last real one. Fail instead: set -e stops the
+      # run before prune, and the failed unit is visible.
+      if [ "$(findmnt -n -o FSTYPE --mountpoint "$mount_path")" != ceph ]; then
+        log "ERROR: CephFS $fs_name: $mount_path is not a mounted CephFS, refusing to back it up"
+        return 1
+      fi
+
       log "CephFS $fs_name: tar + compress + encrypt"
 
       local tmp_export
