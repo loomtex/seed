@@ -24,6 +24,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import time
+
     BASE = "/var/lib/seed-controller/tpm"
 
     def start_vtpm(unit, state):
@@ -36,14 +38,30 @@ pkgs.testers.runNixOSTest {
     def stop_vtpm(unit):
         machine.succeed(f"systemctl stop {unit}")
 
+    def start_vtpm0(unit, state):
+        """start_vtpm, retried until the device is tpm0: the kernel may still
+        hold index 0 just after the previous vtpm-proxy device went away."""
+        for attempt in range(20):
+            u = f"{unit}-{attempt}"
+            start_vtpm(u, state)
+            dev = machine.wait_until_succeeds(
+                f"journalctl -u {u} -o cat | sed -n 's|^New TPM device: /dev/tpm\\([0-9]*\\) .*|\\1|p' | grep ."
+            ).strip()
+            if dev == "0":
+                machine.wait_until_succeeds("test -c /dev/tpmrm0")
+                return u
+            print(f"{u}: vtpm came up as tpm{dev}, retrying")
+            stop_vtpm(u)
+            time.sleep(0.5)
+        raise Exception(f"{unit}: never got tpm0")
+
     def make_instance_tpm(name, identity=True):
         """Fresh TPM state in BASE/s-test-<name>, optionally with an age identity."""
         state = f"{BASE}/s-test-{name}"
-        start_vtpm("mk-" + name, state)
-        machine.wait_until_succeeds("test -c /dev/tpmrm0")
+        unit = start_vtpm0("mk-" + name, state)
         if identity:
             machine.succeed(f"age-plugin-tpm --generate -o {state}/age-identity")
-        stop_vtpm("mk-" + name)
+        stop_vtpm(unit)
         machine.wait_until_fails("test -e /dev/tpmrm0")
         machine.succeed(f"test -s {state}/tpm2-00.permall")
         return state
@@ -72,12 +90,11 @@ pkgs.testers.runNixOSTest {
         assert unverified == ["s-test/good", "UNVERIFIED", fp], unverified
 
     with subtest("tpm0 taken: binds the scratch device over /dev/tpmrm0"):
-        start_vtpm("decoy", "/tmp/decoy")
-        machine.wait_until_succeeds("test -c /dev/tpmrm0")
+        decoy = start_vtpm0("decoy", "/tmp/decoy")
         line = backfill("s-test good", 0)[-1].split()
         assert line == ["s-test/good", "OK", fp], line
         machine.fail("findmnt /dev/tpmrm0")
-        stop_vtpm("decoy")
+        stop_vtpm(decoy)
         machine.wait_until_fails("test -e /dev/tpmrm0")
 
     with subtest("identity from another TPM: BROKEN"):

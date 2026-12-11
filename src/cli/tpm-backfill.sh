@@ -149,18 +149,31 @@ if [ "$fingerprint_only" = 1 ]; then
   tcti="swtpm:path=$scratch/tpm.sock"
 else
   modprobe tpm_vtpm_proxy
-  swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir="$scratch/state" \
-    --ctrl type=unixio,path="$scratch/ctrl.sock" \
-    --log file="$scratch/swtpm.log",level=1 > "$scratch/swtpm.out" 2>&1 &
-  swtpm_pid=$!
-  dev=""
-  for _ in $(seq 100); do
-    dev="$(sed -n 's|^New TPM device: /dev/tpm\([0-9][0-9]*\) .*|\1|p' "$scratch/swtpm.out")"
-    [ -n "$dev" ] && break
-    kill -0 "$swtpm_pid" 2>/dev/null || break
-    sleep 0.1
+  # age-plugin-tpm only opens /dev/tpmrm0, so a scratch device other than
+  # tpm0 is bind-mounted over it (step 4), which needs a /dev/tpmrm0 to
+  # exist. Without a real TPM, the kernel (6.18+) can hold on to index 0
+  # for a moment after the previous vtpm-proxy device went away, and the
+  # scratch TPM comes up as tpm1 with nothing to bind over: start it again.
+  # The scratch state is a copy; restarting it doesn't change the SRK.
+  for attempt in $(seq 20); do
+    swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir="$scratch/state" \
+      --ctrl type=unixio,path="$scratch/ctrl.sock" \
+      --log file="$scratch/swtpm.log",level=1 > "$scratch/swtpm.out" 2>&1 &
+    swtpm_pid=$!
+    dev=""
+    for _ in $(seq 100); do
+      dev="$(sed -n 's|^New TPM device: /dev/tpm\([0-9][0-9]*\) .*|\1|p' "$scratch/swtpm.out")"
+      [ -n "$dev" ] && break
+      kill -0 "$swtpm_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    [ -n "$dev" ] || die "scratch swtpm (vtpm-proxy) did not create a device: $(cat "$scratch/swtpm.out")"
+    { [ "$dev" = 0 ] || [ -e /dev/tpmrm0 ]; } && break
+    [ "$attempt" = 20 ] && die "scratch TPM is tpm$dev and there is no /dev/tpmrm0 to bind over"
+    log "scratch TPM came up as tpm$dev with no /dev/tpmrm0, restarting it"
+    kill "$swtpm_pid" 2>/dev/null || true; wait "$swtpm_pid" 2>/dev/null || true
+    sleep 0.5
   done
-  [ -n "$dev" ] || die "scratch swtpm (vtpm-proxy) did not create a device: $(cat "$scratch/swtpm.out")"
   rmdev="/dev/tpmrm$dev"
   for _ in $(seq 50); do [ -c "$rmdev" ] && break; sleep 0.1; done
   [ -c "$rmdev" ] || die "$rmdev did not appear"
