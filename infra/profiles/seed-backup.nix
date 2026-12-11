@@ -30,22 +30,25 @@ let
     AGE_RECIPIENTS="${lib.concatStringsSep " " (map (r: "-r ${r}") cfg.recipients)}"
     BLACKLIST="${lib.concatStringsSep " " cfg.blacklistPools}"
     STATE_DIR="/persist/seed-backup"
-    export MC_CONFIG_DIR="$STATE_DIR/mc"
-    MC_ALIAS="seed-s3"
+    # rclone remote "seeds3", configured from the environment. env_auth
+    # reads the keys from AWS_SHARED_CREDENTIALS_FILE (minio-client, used
+    # before NixOS 26.11, is abandoned upstream and marked insecure).
+    export RCLONE_CONFIG_SEEDS3_TYPE=s3
+    export RCLONE_CONFIG_SEEDS3_PROVIDER=Other
+    export RCLONE_CONFIG_SEEDS3_ENV_AUTH=true
+    export RCLONE_CONFIG_SEEDS3_ENDPOINT="https://$ENDPOINT"
+    export RCLONE_S3_NO_CHECK_BUCKET=true
+    export RCLONE_CONFIG=/dev/null
+    REMOTE="seeds3:$BUCKET"
     RETAIN=${toString cfg.retainSnapshots}
 
     mkdir -p "$STATE_DIR"
-
-    # Configure mc alias from AWS credentials file
-    ACCESS_KEY=$(grep aws_access_key_id "$AWS_SHARED_CREDENTIALS_FILE" | cut -d= -f2 | tr -d ' ')
-    SECRET_KEY=$(grep aws_secret_access_key "$AWS_SHARED_CREDENTIALS_FILE" | cut -d= -f2 | tr -d ' ')
-    mc alias set "$MC_ALIAS" "https://$ENDPOINT" "$ACCESS_KEY" "$SECRET_KEY" --api S3v4 >/dev/null
 
     log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
     s3_put() {
       local src="$1" key="$2"
-      mc cp "$src" "$MC_ALIAS/$BUCKET/$key"
+      rclone copyto "$src" "$REMOTE/$key"
     }
 
     is_blacklisted() {
@@ -134,8 +137,9 @@ let
     prune_prefix() {
       local prefix="$1"
       local objects
-      objects=$(mc ls "$MC_ALIAS/$BUCKET/$prefix" 2>/dev/null \
-        | awk '{print $NF}' | sort) || return 0
+      objects=$(rclone lsf --files-only "$REMOTE/$prefix" 2>/dev/null \
+        | sort) || return 0
+      [ -n "$objects" ] || return 0
 
       local count
       count=$(echo "$objects" | wc -l)
@@ -147,7 +151,7 @@ let
       to_delete=$(echo "$objects" | head -n -"$RETAIN")
       for obj in $to_delete; do
         log "Pruning $prefix$obj"
-        mc rm "$MC_ALIAS/$BUCKET/$prefix$obj" >/dev/null 2>&1 || true
+        rclone deletefile "$REMOTE/$prefix$obj" >/dev/null 2>&1 || true
       done
     }
 
@@ -240,7 +244,7 @@ in {
       description = "Ceph backup to S3 (encrypted)";
       after = [ "ceph.target" "network-online.target" ];
       wants = [ "network-online.target" ];
-      path = [ ceph age pkgs.gnutar pkgs.minio-client pkgs.coreutils pkgs.zstd pkgs.util-linux pkgs.getent pkgs.gawk ];
+      path = [ ceph age pkgs.gnutar pkgs.rclone pkgs.coreutils pkgs.zstd pkgs.util-linux pkgs.getent pkgs.gawk ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = backupScript;
