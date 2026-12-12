@@ -51,6 +51,14 @@
           hash = "sha256-94YCkyIZEl4hHF9b/YTtz9TsXOiPyUT4JIQT9mW+8jY=";
         };
 
+        # Upstream 06b41351779e (v7.2, stable 6.18.37, CVE-2026-53381): since
+        # 6.18 RELEASE is async, and a virtiofs submount superblock (virtiofsd
+        # --announce-submounts) torn down by an exiting private mount namespace
+        # leaves the RELEASE reply to iput() a dead inode. The oops kills the
+        # virtio-fs done_work kworker, so every later read in the guest hangs
+        # and the agent dies. Drop once the version above is >= 6.18.37.
+        patches = [ ./patches/guest-kernel-virtiofs-submount-uaf.patch ];
+
         nativeBuildInputs = with final; [
           flex bison bc perl openssl elfutils
         ];
