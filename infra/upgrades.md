@@ -109,7 +109,7 @@ column), not from memory: an upgrade can span sessions.
 | `canary-verified` | Canary on the branch's system, checks below pass; Lease still held (`upgrade-phase=held`, `UpgradeCanaryHolding`) |
 | `merged` | `origin/master` contains the branch's commits |
 | `rolling` | Some nodes run master's system, the rest are queued one at a time |
-| `done` | Every node runs master's system (`readlink -f /run/current-system` = `/run/seed-upgrade/state` `.system`), Lease free, cluster healthy, run log written |
+| `done` | Every node runs master's system (`readlink -f /run/current-system` = `/run/seed-upgrade/state` `.system`, and that `.rev` is master; for the canary, whose `.rev` is the branch commit, compare with master's evaluated toplevel instead, see "merged → rolling → done"), Lease free (Lease absent or `spec.holderIdentity` empty), cluster healthy, run log written |
 
 ### planned
 
@@ -282,8 +282,19 @@ git merge --ff-only <branch> && git push origin master
 git push github --delete <branch> && git branch -d <branch>
 ```
 Then end the canary hold: `kubectl delete lease node-upgrade -n seed-system`.
-The canary already runs the branch's system; if master is the same commit
-its next upgrade is a no-op.
+The canary's agent leaves its hold loop within a minute and does not take
+the Lease again (nothing is annotated); check it stays absent for ~90 s
+before starting the next node. The canary already runs the branch's
+system; if master is the same commit its next upgrade is a no-op.
+
+The push to `origin` also fires the silo webhook: the controller
+reconciles the production instance flake from master. Look at the result
+(`kubectl logs -n seed-system deploy/seed-controller --since=10m | grep
+'seed/archive/master'`, want `reconciliation complete`). A k3s-only change
+leaves the instance images alone; a failure there is about the instance
+flake, not the nodes, and doesn't block the rollout, but report it. (2026-12-12:
+it failed before and after the 1.37 merge on `buildGo125Module` from the
+root flake's sops-nix pin, a 26.11 leftover.)
 
 ### merged → rolling → done
 
@@ -292,10 +303,25 @@ and host-agent images, and its switch rolls the cluster-wide DaemonSets.
 ```bash
 kubectl annotate node seed-atl1-2 --overwrite seed.loom.farm/upgrade-now=true
 ```
-Wait for its `UpgradeComplete` (sorted events, above) and a free Lease,
-check pods are all Running again, then the next node. A switch takes ~2-6
-min when the cache is warm; a reboot ~15 min; atl1-1 with new images up to
-~1 h. Then verify `done` (detection above) and write the run log.
+Wait for its `UpgradeComplete` (sorted events, above, newer than your
+annotate) and a free Lease, check pods are all Running again, then the
+next node. Run kubectl for atl1-1's upgrade from atl1-2. A switch takes
+~2-6 min when the cache is warm (k3s 1.37: atl1-2 2.5 min, atl1-1 5.5
+min); a reboot ~15 min; atl1-1 with new images up to ~1 h.
+
+Then verify `done` (detection above). The canary's state file names the
+branch commit, not master. If master only added docs on top of what the
+canary ran, its toplevel is the same path; check without building:
+```bash
+nix eval --option eval-cache false --raw \
+  "github:loomtex/seed/<master commit>?dir=infra#nixosConfigurations.seed-atl1-3.config.system.build.toplevel.outPath"
+```
+(= `readlink -f /run/current-system` on atl1-3). Otherwise upgrade the
+canary again from master like the other nodes. For k3s minors, the etcd
+cluster version moves when the last node comes up (`journalctl -u k3s |
+grep "cluster version is updated"`); from then on rollback is
+snapshot-only. Write the run log: finish the row in `.state/atl1.md` and
+commit it to master (signed, co-author line).
 
 ## Change types
 
