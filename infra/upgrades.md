@@ -60,6 +60,18 @@ work out yourself is a step the next run shouldn't have to.
     (setsid nohup bash -c "<command> > out 2> log; echo \$? > rc" >/dev/null 2>&1 < /dev/null &)'
   ssh -n seed-atl1-2 'cat ~/build/<job>/rc 2>/dev/null'   # empty = still running
   ```
+  The `<command>` sits inside three layers of quoting (local single quotes,
+  remote double quotes, `bash -c`); anything with its own quotes or
+  redirections (a loop, `--option builders ""`) breaks silently or with an
+  "unexpected EOF". For more than one command, write a script to the node
+  first and run that:
+  ```bash
+  ssh seed-atl1-2 'mkdir -p ~/build/<job> && cat > ~/build/<job>/run.sh' <<'EOF'
+  ...commands, exit non-zero on failure...
+  EOF
+  ssh -n seed-atl1-2 'cd ~/build/<job> && rm -f rc &&
+    (setsid nohup bash -c "bash run.sh > out 2> log; echo \$? > rc" >/dev/null 2>&1 < /dev/null &)'
+  ```
 - `pkill -f <pattern>` over ssh matches the remote shell's own command
   line if the pattern appears in it; use a bracket trick (`"[k]136build"`).
 - Tools inside `systemd-run` units don't have the system PATH; use full
@@ -72,6 +84,10 @@ work out yourself is a step the next run shouldn't have to.
            | sort_by(.lastTimestamp // .eventTime, (.metadata.resourceVersion | tonumber))
            | .[] | "\(.lastTimestamp) \(.reason) \(.message)"' | tail -5
   ```
+  Earlier runs' events stay listed (an hour or more), so only count
+  events newer than your annotate. A canary's `UpgradeComplete` and
+  `UpgradeCanaryHolding` land in the same second and may print in either
+  order; the Lease (`upgrade-phase=held`) is the tie-breaker.
   Terminal events: `UpgradeComplete`, `UpgradeFailed`, `UpgradeHeld`,
   `UpgradeCanaryHolding`, `UpgradeSkipped`, `UpgradeRejected`,
   `UpgradeLeaseUnavailable`. Also watch the Lease
@@ -111,15 +127,26 @@ column), not from memory: an upgrade can span sessions.
    see above), one after another:
    ```bash
    nix build --option builders "" --option eval-cache false --no-link --print-out-paths \
-     "github:loomtex/seed/<branch>?dir=infra#nixosConfigurations.seed-atl1-N.config.system.build.toplevel"
+     "github:loomtex/seed/<commit>?dir=infra#nixosConfigurations.seed-atl1-N.config.system.build.toplevel"
    ```
+   Use the pushed commit hash rather than the branch name: nix caches what
+   a `github:` branch ref resolves to (tarball-ttl, ~1 h), so after a
+   second push a branch-name build can silently build the old commit (or
+   add `--refresh`). The canary itself takes the branch name; the agent's
+   unit refreshes.
    Building from GitHub (not an rsync of a working tree) tests exactly what
    the agent will build, and pushes everything to the cache so each node's
    own build later is mostly substitution. atl1-1's closure includes the
    controller images and takes longest.
-3. Look at the closure diff for one node:
-   `nix run nixpkgs#nvd -- diff /run/current-system <built path>` on that
-   node. Anything you can't explain from the change → stop and find out.
+3. Look at the closure diff for the canary node, on that node. The path
+   was built on atl1-2, so realise it from the cache first:
+   ```bash
+   ssh -n seed-atl1-3 'P=<built path>; nix-store -r $P >/dev/null &&
+     nix run nixpkgs#nvd -- diff /run/current-system $P;
+     for f in kernel initrd; do [ "$(readlink /run/current-system/$f)" = "$(readlink $P/$f)" ] && echo "$f same"; done'
+   ```
+   Anything you can't explain from the change → stop and find out. Same
+   kernel and initrd = the agent will take the switch path (no reboot).
 
 ### prepared → preflighted
 
@@ -184,7 +211,7 @@ On top of the agent's health gate, check what the change could break:
     runtimeClassName: kata
     restartPolicy: Never
     automountServiceAccountToken: false
-    containers: [{name: c, image: "$img"}]
+    containers: [{name: c, image: "$img", securityContext: {privileged: true}}]
   EOF
     sleep 100; kubectl -n canary-smoke get pod smoke --no-headers   # want 1/1 Running, 0 restarts
   done
@@ -192,6 +219,12 @@ On top of the agent's health gate, check what the change could break:
   ```
   (`sleep` here is fine in a script on the node; in a tool that forbids
   foreground sleeps, run the loop detached and poll.)
+  `privileged: true` is required: the controller runs every instance
+  container privileged (`src/controller/manifests.ts`), and without it the
+  guest's NixOS stage 2 gets `mount: /proc: permission denied` and the pod
+  goes to `Error` within ~5 s on *any* node, old or new. If smoke fails,
+  run the same pod on a not-yet-upgraded node as a control before blaming
+  the change.
 - **TPM instances** (anything in the Kata shim, swtpm, CephFS, guest
   kernel): get a TPM instance to boot on the canary. The demo instances are
   safe to restart: `hello` (`s-heytkndeme4t`) and `shoot-demo`
@@ -199,9 +232,21 @@ On top of the agent's health gate, check what the change could break:
   (`kubectl delete pods -n <ns> -l seed.loom.farm/managed-by=seed`); if they
   don't land on the canary, cordon the other two nodes, delete again, and
   uncordon them once the pods are scheduled (cordon doesn't touch running
-  pods). Pass = Running, 0 restarts, and in `kubectl logs` the guest reached
+  pods). The demo pods usually already run on atl1-3 and a switch keeps
+  them running on the *old* VMs, so cordon the other two before deleting
+  to make sure the new pods boot on the canary. Pass = Running, 0
+  restarts, and in `kubectl logs` the guest reached
   `multi-user` with no failed units; `seed-tpm-init` skipped (identity
-  exists) is the expected line.
+  exists) is the expected line. The logs are journal JSON, one object per
+  line, so filter on `MESSAGE` and `PRIORITY`:
+  ```bash
+  kubectl logs -n <ns> -l seed.loom.farm/managed-by=seed --tail=-1 |
+    jq -Rr 'fromjson? | select((.MESSAGE|tostring|test("Multi-User|seed-tpm-init|[Ff]ailed"))
+             or ((.PRIORITY // "6")|tonumber) <= 3)
+           | "\(.PRIORITY) \(.SYSLOG_IDENTIFIER // ""): \(.MESSAGE|tostring|.[0:160])"'
+  ```
+  Want: `Reached target Multi-User System.`, the `seed-tpm-init` skip
+  line, and nothing at priority ≤ 3.
 - When a Kata VM dies, look at the **guest** kernel log before anything
   else (agent debug console, `dmesg -n 8`): the 26.11 root cause was an
   oops that a quiet console hid.
@@ -234,15 +279,67 @@ min when the cache is warm; a reboot ~15 min; atl1-1 with new images up to
 
 **k3s minor (1.N → 1.N+1).** One minor at a time; never skip. k3s comes
 from the nix-snapshotter fork (`github:joshperry/nix-snapshotter/k3s-1.N-support`,
-input in the root `flake.nix`); the fork branch must exist and pass its VM
-tests first. Read the Kubernetes "urgent upgrade notes" and removals for the
-version and the k3s release notes (docs.k3s.io/release-notes/v1.N.X).
-Check the deprecated-API metric and anything the notes remove (e.g. 1.36:
-`gitRepo` volumes, `Service.spec.externalIPs` deprecation). Containerd config
-template changes show up as `config-v3.toml.tmpl` in the k3s module.
-Rollback below 1.N+1 needs the etcd snapshot (`snapshotted`) and the k3s
-cluster-reset procedure: don't attempt it without the operator.
-Usually a switch, no reboot (k3s restarts, running pods survive).
+input in the root `flake.nix`, `inputs.nixpkgs.follows = "nixpkgs"`, so the
+k3s version is whatever `k3s_1_N` is in *seed's* nixpkgs).
+
+- **The change** is the input URL plus both lock files (the infra flake
+  takes seed as `path:..` and pins its own copy of the transitive inputs):
+  ```bash
+  sed -i 's#nix-snapshotter/k3s-1.N-support#nix-snapshotter/k3s-1.M-support#' flake.nix
+  nix flake update nix-snapshotter          # root flake.lock
+  (cd infra && nix flake update seed)       # infra/flake.lock
+  ```
+  Plus whatever the fork branch's commits say changed for consumers
+  (`git log k3s-1.N-support..k3s-1.M-support` in `~/projects/nix-snapshotter`,
+  remote `github`). 1.36 needed module.nix changes (containerd config v3);
+  1.37 needed none.
+- **Fork VM tests.** "Passes its VM tests" means you ran them: the fork's
+  CI only runs on PRs to main with a label, so a support branch has no
+  check results (`gh api repos/joshperry/nix-snapshotter/commits/<rev>/status`
+  = pending, no contexts). Check that the fork's locked nixpkgs rev equals
+  seed's (`flake.lock`, node `nixpkgs`); if not, add
+  `--override-input nixpkgs github:nixos/nixpkgs/<seed's rev>`. Run on
+  atl1-2 (KVM; detached script, see above), ~10 min with a warm cache:
+  ```bash
+  R=github:joshperry/nix-snapshotter/<rev>
+  nix build -L --option builders "" --no-link "$R#checks.x86_64-linux.k3s-pause-image"
+  nix run -L --option builders "" "$R#test-k3s"
+  nix run -L --option builders "" "$R#test-k3s-external"
+  ```
+  Pass = every step exits 0 (`test script finished` per test). The logs
+  are full of flannel `subnet.env` / `context deadline exceeded` errors
+  while the VM's k3s comes up; those are normal.
+- **Release notes.** k3s: docs.k3s.io/release-notes/v1.M.X (component
+  table per patch release: containerd, etcd, runc, flannel). Kubernetes:
+  read the raw changelog,
+  `https://raw.githubusercontent.com/kubernetes/kubernetes/master/CHANGELOG/CHANGELOG-1.M.md`
+  (the github.com blob page renders no text for fetchers), sections
+  "Urgent Upgrade Notes" and "Deprecation"/"API Change". The
+  kubernetes.io deprecation guide lags (in 2026-12 its newest section was
+  1.32); don't take a missing section as "nothing removed".
+- **What to check against the notes:** the deprecated-API metric (in
+  preflight); alpha/beta API groups the notes drop
+  (`kubectl api-versions`); removed kubelet/apiserver flags against the
+  k3s `ExecStart` (`systemctl cat k3s`) and `/run/k3s/node-config.yaml`;
+  etcd version jumps (a minor etcd bump makes rollback snapshot-only).
+  Past ones: 1.36 `gitRepo` volumes, `Service.spec.externalIPs`
+  deprecation, containerd config v3 (`config-v3.toml.tmpl` in the k3s
+  module); 1.37 drops `scheduling.k8s.io/v1alpha2` (not enabled here), the
+  kubelet cAdvisor flags (not set here), refuses a loopback advertise
+  address (nodes use VPC IPs), and moves etcd 3.6 → 3.7 (the cluster
+  version stays 3.6 until every member runs 3.7, then bumps itself: from
+  then on going back is snapshot-only).
+- **Bundled addons vs nixpkgs.** k3s embeds the charts its addon
+  manifests point at; nixpkgs' k3s build embeds only the ones in its
+  `chart-versions.nix` (traefik, traefik-crd). A new bundled addon in a
+  k3s release shows up as a `helm-install-<addon>` Job in kube-system that
+  fails with `404 Not Found` on `https://10.43.0.1:443/static/charts/...`
+  on every node, upgraded or not. 1.37.2 added `gateway-api-crd`
+  (Gateway API CRDs 1.6.301). Compare
+  `/var/lib/rancher/k3s/server/manifests/` on the canary with an old node.
+- Rollback below 1.M needs the etcd snapshot (`snapshotted`) and the k3s
+  cluster-reset procedure: don't attempt it without the operator.
+- Usually a switch, no reboot (k3s restarts, running pods survive).
 
 **Host kernel.** Reboot path: the agent drains, sets Ceph `noout` on the
 node's CRUSH host, reboots, waits for Ceph recovery. Kernel Ceph clients
