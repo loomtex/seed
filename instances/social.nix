@@ -54,8 +54,9 @@ in {
       instance-expose-public-timeline = true;
       instance-deliver-to-shared-inboxes = true;
 
-      # Sensible limits
-      media-remote-cache-days = 7;
+      # Sensible limits. Remote media cache: GoToSocial 0.22 replaced
+      # media-remote-cache-days with media-remote-cache-duration, whose
+      # default (7 days) is what we set before.
       accounts-registration-open = false;
     };
   };
