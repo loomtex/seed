@@ -14,6 +14,7 @@
 , fsid                # Ceph cluster FSID
 , pool ? "k8s-rbd"
 , secretName ? "csi-rbd-secret"
+, userID ? "k8s"        # Ceph client name (client.<userID>) the secret authenticates as
 , secretKey           # Ceph auth key (string — use sops.placeholder for runtime substitution)
 , storageClassName ? "ceph-rbd"
 , isDefaultClass ? true
@@ -368,13 +369,13 @@ in {
 
   # JSON string for the k8s Secret — use with sops.templates so the key
   # is substituted at activation time, not baked into the nix store.
-  # The caller passes secretKey = config.sops.placeholder."ceph/csi-k8s-key"
+  # The caller passes secretKey = config.sops.placeholder."ceph/csi-rbd-key"
   # which sops-nix replaces with the decrypted value at activation.
   secretManifestJSON = builtins.toJSON {
     apiVersion = "v1"; kind = "Secret";
     metadata = { name = secretName; inherit namespace; };
     stringData = {
-      userID = "k8s";
+      inherit userID;
       userKey = secretKey;
     };
   };

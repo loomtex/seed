@@ -1,7 +1,7 @@
 # Ceph RBD CSI driver — enables PVC provisioning from the Ceph pool.
 #
 # Three concerns:
-#   1. Bootstrap: create k8s-rbd pool + client.k8s user (idempotent oneshot)
+#   1. Bootstrap: create k8s-rbd pool + client.csi-rbd user (idempotent oneshot)
 #   2. Host config: rbd kernel module
 #   3. k8s manifests: CSI driver + provisioner + nodeplugin via seed.k8s.services
 #
@@ -23,10 +23,11 @@ let
   csiRbd = mkCephCsiRbd {
     monitors = lib.mapAttrsToList (_: n: "${n.vpcIp}:6789") clusterNodes;
     fsid = clusterCeph.fsid;
-    secretKey = config.sops.placeholder."ceph/csi-k8s-key";
+    secretKey = config.sops.placeholder."ceph/csi-rbd-key";
+    userID = "csi-rbd";
   };
 in {
-  sops.secrets."ceph/csi-k8s-key" = {
+  sops.secrets."ceph/csi-rbd-key" = {
     sopsFile = ../secrets/seed-system-atl1.yaml;
   };
 
@@ -48,7 +49,7 @@ in {
       RemainAfterExit = true;
     };
     script = let
-      csiKeyFile = config.sops.secrets."ceph/csi-k8s-key".path;
+      csiKeyFile = config.sops.secrets."ceph/csi-rbd-key".path;
     in ''
       set -euo pipefail
 
@@ -73,21 +74,19 @@ in {
         echo "Pool k8s-rbd already exists"
       fi
 
-      # client.k8s (like client.cephfs) stays an `aes` key: the kernel RBD and
-      # CephFS clients only speak aes256k from Linux 7.0. Every other key in
-      # ATL1 is aes256k, and its mons refuse to create new aes keys
-      # (mon_auth_allow_insecure_key=false): recreating this one there needs
-      # that set back to true first.
-      # Create CSI user with pre-generated key from sops.
-      # ceph auth import replaces get-or-create because --key authenticates
-      # the client, not the new user. Import a keyring with our key instead.
-      if ! ${ceph.out}/bin/ceph -k ${adminKeyring} auth get client.k8s &>/dev/null; then
-        echo "Creating client.k8s with sops-managed key..."
+      # client.csi-rbd: aes256k key from sops (needs Linux >= 7.0 for krbd).
+      # It replaced client.k8s (aes) on 2026-12-12 under a new name, because
+      # rotating a key in place breaks every mapped krbd device at its next
+      # re-authentication. Import a keyring with our key: get-or-create (and
+      # `auth add`, on Tentacle) would make an aes key, which ATL1's mons
+      # refuse. Import overwrites, so only run it when the entity is missing.
+      if ! ${ceph.out}/bin/ceph -k ${adminKeyring} auth get client.csi-rbd &>/dev/null; then
+        echo "Creating client.csi-rbd with sops-managed key..."
         CSI_KEY=$(cat ${csiKeyFile})
         TMPKR=$(mktemp)
         ${ceph.out}/bin/ceph-authtool "$TMPKR" \
           --create-keyring \
-          --name client.k8s \
+          --name client.csi-rbd \
           --add-key "$CSI_KEY" \
           --cap mon 'profile rbd' \
           --cap osd 'profile rbd pool=k8s-rbd' \
@@ -95,7 +94,7 @@ in {
         ${ceph.out}/bin/ceph -k ${adminKeyring} auth import -i "$TMPKR"
         rm -f "$TMPKR"
       else
-        echo "client.k8s already exists"
+        echo "client.csi-rbd already exists"
       fi
 
       echo "Ceph CSI bootstrap complete"

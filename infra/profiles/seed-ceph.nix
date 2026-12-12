@@ -300,25 +300,34 @@ in {
       # Create filesystem (idempotent)
       ${ceph.out}/bin/ceph -k ${adminKeyring} fs new seed-fs cephfs-metadata cephfs-data 2>/dev/null || true
 
-      # Create client auth for host mount, only if missing. client.cephfs is an
-      # aes key (kernel clients need Linux >= 7.0 for aes256k), and Tentacle
-      # with mon_auth_allow_insecure_key=false rejects get-or-create on it even
-      # when the entity already exists, which failed this unit on every boot
-      # and left CephFS (TPM state) unmounted cluster-wide.
-      if ! ${ceph.out}/bin/ceph -k ${adminKeyring} auth get client.cephfs >/dev/null 2>&1; then
-        ${ceph.out}/bin/ceph -k ${adminKeyring} auth get-or-create client.cephfs \
-          mon 'allow r' \
-          osd 'allow rw pool=cephfs-metadata, allow rw pool=cephfs-data' \
-          mds 'allow rw'
+      # Client auth for the host mount: client.host-cephfs, an aes256k key
+      # (kernel CephFS needs Linux >= 7.0 for it). It replaced client.cephfs
+      # (aes) on 2026-12-12 under a new name, because rotating a key in place
+      # breaks mounted clients at their next re-authentication. Never use
+      # get-or-create here: it makes an `aes` key, which ATL1's mons refuse
+      # (mon_auth_allow_insecure_key=false), and that failure under set -e
+      # once left CephFS (TPM state) unmounted cluster-wide for 9 days.
+      # Import a keyring with an explicit aes256k key instead (`auth add`
+      # ignores the keyring's key on Tentacle and fails the same way). Import
+      # overwrites, so only run it when the entity is missing.
+      if ! ${ceph.out}/bin/ceph -k ${adminKeyring} auth get client.host-cephfs >/dev/null 2>&1; then
+        TMPKR=$(mktemp)
+        ${ceph.out}/bin/ceph-authtool "$TMPKR" --create-keyring \
+          --name client.host-cephfs --key-type aes256k --gen-key \
+          --cap mon 'allow r' \
+          --cap osd 'allow rw pool=cephfs-metadata, allow rw pool=cephfs-data' \
+          --cap mds 'allow rw'
+        ${ceph.out}/bin/ceph -k ${adminKeyring} auth import -i "$TMPKR"
+        rm -f "$TMPKR"
       fi
 
       # Get client key for kernel mount
-      CEPHFS_SECRET=$(${ceph.out}/bin/ceph -k ${adminKeyring} auth get-key client.cephfs)
+      CEPHFS_SECRET=$(${ceph.out}/bin/ceph -k ${adminKeyring} auth get-key client.host-cephfs)
 
       # Mount CephFS (kernel 5.11+ syntax: name@fsid.fsname=/)
       mkdir -p /var/lib/seed-controller/tpm
       if ! mountpoint -q /var/lib/seed-controller/tpm; then
-        mount -t ceph cephfs@${clusterCeph.fsid}.seed-fs=/ /var/lib/seed-controller/tpm \
+        mount -t ceph host-cephfs@${clusterCeph.fsid}.seed-fs=/ /var/lib/seed-controller/tpm \
           -o secret="$CEPHFS_SECRET",mon_addr=${monAddrOption}
       fi
     '';
