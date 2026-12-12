@@ -187,6 +187,26 @@ A failure releases the Lease like any failed upgrade (`UpgradeFailed`): read
 Requires the canary node's own system to already have upgrade-ref support
 in `seed-upgrade.sh` (rolled out 2026-12; true for all nodes since then).
 
+**Re-running the canary** (a fix pushed to the branch after a canary,
+while the canary still holds the Lease): go back to `prepared` (build all
+three nodes from the new commit, closure diff on the canary against its
+*current* system, which is the old branch commit). Then annotate first,
+delete the Lease second:
+```bash
+kubectl annotate node seed-atl1-3 --overwrite \
+  seed.loom.farm/upgrade-ref=<branch> seed.loom.farm/upgrade-now=true
+kubectl delete lease node-upgrade -n seed-system
+```
+While it holds, the agent is parked inside its hold loop and doesn't look
+at node annotations at all, so annotating alone does nothing, and
+`upgrade-now` set during the hold isn't lost either. Deleting the Lease ends
+the hold within one renewal (≤ 60 s); the agent's next tick (≤ 30 s)
+reads the annotations and re-acquires the Lease (≤ 60 s retry). Nothing else
+can take the Lease in that gap unless another node has `upgrade-now` set
+or its nightly window falls in it (04:00-05:40 local), so check both
+first. Only count events newer than the annotate. A snapshot is not needed
+again if the etcd/k3s versions didn't move since the first one.
+
 ### canary-running → canary-verified
 
 On top of the agent's health gate, check what the change could break:
@@ -241,10 +261,12 @@ On top of the agent's health gate, check what the change could break:
   line, so filter on `MESSAGE` and `PRIORITY`:
   ```bash
   kubectl logs -n <ns> -l seed.loom.farm/managed-by=seed --tail=-1 |
-    jq -Rr 'fromjson? | select((.MESSAGE|tostring|test("Multi-User|seed-tpm-init|[Ff]ailed"))
-             or ((.PRIORITY // "6")|tonumber) <= 3)
-           | "\(.PRIORITY) \(.SYSLOG_IDENTIFIER // ""): \(.MESSAGE|tostring|.[0:160])"'
+    jq -Rr 'fromjson? | select((.MESSAGE|tostring|test("Multi-User|[Ff]ailed"))
+             or ((.UNIT // "")|test("seed-tpm-init")) or ((.PRIORITY // "6")|tonumber) <= 3)
+           | "\(.PRIORITY) \(.UNIT // .SYSLOG_IDENTIFIER // ""): \(.MESSAGE|tostring|.[0:160])"'
   ```
+  (systemd's skip/start messages carry the unit's *description*, not its
+  name, so match `seed-tpm-init` on `UNIT`.)
   Want: `Reached target Multi-User System.`, the `seed-tpm-init` skip
   line, and nothing at priority ≤ 3.
 - When a Kata VM dies, look at the **guest** kernel log before anything
@@ -337,6 +359,12 @@ k3s version is whatever `k3s_1_N` is in *seed's* nixpkgs).
   on every node, upgraded or not. 1.37.2 added `gateway-api-crd`
   (Gateway API CRDs 1.6.301). Compare
   `/var/lib/rancher/k3s/server/manifests/` on the canary with an old node.
+  Seed's policy is to disable k3s' bundles (`seed.k3s.disableDefaults` in
+  `module.nix`: option enum + default). On the next k3s start the disable
+  deletes the manifest, the Addon and the HelmChart, and helm-controller
+  runs a `helm-delete-<addon>` Job that succeeds even though nothing was
+  installed; afterwards `kubectl -n kube-system get helmchart,addon,job`
+  shows nothing for it.
 - Rollback below 1.M needs the etcd snapshot (`snapshotted`) and the k3s
   cluster-reset procedure: don't attempt it without the operator.
 - Usually a switch, no reboot (k3s restarts, running pods survive).
