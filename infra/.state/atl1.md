@@ -85,3 +85,13 @@ Updated by the provisioning agent after each transition.
 | Age key | age1uzcjxhj5jnu0r5h0q8cqf7rj4tzdcp5zs6xk4rv0257n32pfxvysj7lvm3 |
 | iPXE script | ba746a49-9b1b-403f-be65-98295a47b661 |
 | Notes | k3s server, LUKS+Clevis, dual-stack. k3s+ceph running. |
+
+## Upgrades
+
+Run log for `upgrades.md`: one row per upgrade, newest last.
+
+| Date | Change | Master | Canary | Snapshot | Notes |
+|------|--------|--------|--------|----------|-------|
+| 2026-12-12 | NixOS 26.11 + Linux 7.3.8 (hosts), kata 3.32 | 35a5455 | atl1-3 by hand; Kata VMs died ~40 s | — | Root cause guest 6.18 virtiofs submount UAF (CVE-2026-53381), patched in the guest kernel; reboot path on all nodes |
+| 2026-12-12 | Ceph kernel clients to aes256k (client.host-cephfs, client.csi-rbd) | 768d87f, 202e193 | node-by-node CephFS remount | — | New entities, old ones deleted after no sessions; mons allow only aes256k |
+| 2026-12-12 | k3s 1.35.10 → 1.36.6, containerd config v3 | 3ca0aae | atl1-3 by hand (switch + Lease held); smoke 3/3, TPM demo instances OK | pre-k3s-1-36-seed-atl1-1-1797106527 | Switch path, no reboots; done |

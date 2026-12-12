@@ -15,6 +15,7 @@ orchestrator.** The key files are:
 - `cluster.nix` — What should exist (hardware inventory, desired topology)
 - `states.md` — How to get there (state model, transitions, detection rules)
 - `.state/atl1.md` — Where we are now (runtime state, tracked over time by git)
+- `upgrades.md` — How to roll a change onto running nodes (canary, gates, change types); same living-document rule
 
 Read `cluster.nix` to know the desired end state. Read `states.md` to
 understand the lifecycle transitions. Probe the actual infrastructure
@@ -42,6 +43,7 @@ infra/
 ├── flake.nix              # NixOS machine exports + devshell + helper apps
 ├── cluster.nix            # Hardware inventory + desired topology
 ├── states.md              # State model + transition definitions
+├── upgrades.md            # Upgrade narrative (branch → canary → master → nodes)
 ├── CLAUDE.md              # This file — agent context
 ├── .sops.yaml             # Secret encryption rules
 ├── .gitignore
@@ -235,6 +237,10 @@ The fsid is in `cluster.nix` (`ceph.fsid`). Per-node OSD config (osdId, osdDevic
 is also in `cluster.nix` and passed to the profile via `specialArgs`.
 
 ### Node Upgrades and Ceph
+
+The end-to-end process for an upgrade (preparing a branch, the canary,
+the approval gate, rolling the nodes) is `upgrades.md`. This section is
+the Ceph side only.
 
 Node upgrades are run by the upgrade agent in the host-agent DaemonSet
 (see the root CLAUDE.md, "Node upgrades"), one node at a time under the

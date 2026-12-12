@@ -4,7 +4,12 @@
 # Started by the upgrade agent (src/host-agent/upgrade.ts), which reads the
 # outcome from /run/seed-upgrade/state:
 #   { "outcome": "switched" | "reboot-required" | "failed",
-#     "system": <store path>, "time": <iso>, "invocation": <id>, "error"?: <msg> }
+#     "system": <store path>, "time": <iso>, "invocation": <id>,
+#     "ref": <branch/tag or "">, "rev": <commit or "">, "error"?: <msg> }
+#
+# $state_dir/ref (written by the agent for seed.loom.farm/upgrade-ref): build
+# that branch or tag instead of the repo's default branch. Read and removed
+# at the start of every run, so it applies to exactly one run.
 #
 # Env (from infra/profiles/seed-upgrade.nix):
 #   SEED_UPGRADE_REPO  github owner/repo   (loomtex/seed)
@@ -18,6 +23,8 @@ rm -f "$state" "$state.tmp"
 
 stage="init"
 system=""
+want_ref=""
+rev=""
 
 write_state() {
   local outcome="$1" error="${2:-}"
@@ -27,7 +34,9 @@ write_state() {
     --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg invocation "${INVOCATION_ID:-}" \
     --arg error "$error" \
-    '{outcome: $outcome, system: $system, time: $time, invocation: $invocation}
+    --arg ref "$want_ref" \
+    --arg rev "$rev" \
+    '{outcome: $outcome, system: $system, time: $time, invocation: $invocation, ref: $ref, rev: $rev}
      + (if $error != "" then {error: $error} else {} end)' > "$state.tmp"
   mv "$state.tmp" "$state"
 }
@@ -44,12 +53,29 @@ on_exit() {
 trap on_exit EXIT
 cd "$work"
 
+# Canary ref from the agent. Branch/tag names only (same rule as
+# validUpgradeRef in src/host-agent/upgrade-logic.ts): a bare commit hash
+# could name any commit in the fork network.
+stage="read ref"
+if [ -e "$state_dir/ref" ]; then
+  want_ref="$(head -c 256 "$state_dir/ref" | tr -d '\n')"
+  rm -f "$state_dir/ref"
+  if ! [[ "$want_ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+     || [[ "$want_ref" =~ ^[0-9a-f]{7,40}$ ]] \
+     || [[ "$want_ref" == *..* || "$want_ref" == *//* || "$want_ref" == */ || "$want_ref" == *. || "$want_ref" == *.lock ]]; then
+    echo "refusing ref '$want_ref': not a branch or tag name" >&2
+    exit 1
+  fi
+  echo "seed-upgrade: canary ref $want_ref"
+fi
+
 # Pin the revision once so build, classification and boot/switch all use the
 # same commit even if the branch moves mid-run.
 stage="resolve flake"
-rev="$(nix flake metadata --json --refresh "github:$SEED_UPGRADE_REPO?dir=$SEED_UPGRADE_DIR" | jq -r '.locked.rev // empty')"
+src="github:$SEED_UPGRADE_REPO?dir=$SEED_UPGRADE_DIR${want_ref:+&ref=$want_ref}"
+rev="$(nix flake metadata --json --refresh "$src" | jq -r '.locked.rev // empty')"
 if [ -z "$rev" ]; then
-  echo "could not resolve a locked revision for github:$SEED_UPGRADE_REPO" >&2
+  echo "could not resolve a locked revision for $src" >&2
   exit 1
 fi
 ref="github:$SEED_UPGRADE_REPO/$rev?dir=$SEED_UPGRADE_DIR#$SEED_UPGRADE_HOST"

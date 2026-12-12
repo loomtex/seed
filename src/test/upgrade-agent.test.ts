@@ -10,7 +10,7 @@ import {
 import {
   UPGRADE_ANNOTATIONS as A, acquireDecision, leaseExpired, toMs, podsToDrain,
   clusterHealthProblems, nodeHealthProblem, classifyRun, decideResume, parseSystemctlShow,
-  parseStateFile, parseMode, nodeInternalIp, type UnitState,
+  parseStateFile, parseMode, nodeInternalIp, validUpgradeRef, type UnitState,
 } from "../host-agent/upgrade-logic.js";
 
 const sn = (name: string, controlPlane = true) => ({ name, controlPlane });
@@ -329,5 +329,25 @@ describe("resume decision", () => {
     assert.equal((decideResume({ ...base, lease: lz }) as { outcome: string }).outcome, "failed");
     // state file left over from an earlier run doesn't count
     assert.equal((decideResume({ ...base, lease: lz, stateFile: { outcome: "switched", time: "2026-10-31T11:10:00Z" } }) as { outcome: string }).outcome, "failed");
+  });
+});
+
+describe("upgrade-ref validation", () => {
+  it("accepts branch and tag names", () => {
+    for (const r of ["k3s-1.37", "master", "feature/canary", "v1.2.3", "nixos-26.11"]) {
+      assert.equal(validUpgradeRef(r), true, r);
+    }
+  });
+
+  it("rejects commit hashes (fork-network commits resolve under the parent repo)", () => {
+    for (const r of ["3ca0aae", "3ca0aae7d2c27199a66ea3f21b3c24afa8902ffa"]) {
+      assert.equal(validUpgradeRef(r), false, r);
+    }
+  });
+
+  it("rejects anything that isn't a plain ref name", () => {
+    for (const r of [undefined, "", "-x", "a..b", "a//b", "a/", "a.", "a.lock", "a b", "a;b", "a&ref=b", "a?dir=x", "$(id)", "x".repeat(201)]) {
+      assert.equal(validUpgradeRef(r), false, String(r));
+    }
   });
 });

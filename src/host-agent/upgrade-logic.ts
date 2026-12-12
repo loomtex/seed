@@ -32,6 +32,12 @@ export const UPGRADE_ANNOTATIONS = {
   UPGRADE_NOW: `${LABEL_DOMAIN}/upgrade-now`,
   /** Node: "true" with upgrade-now = reboot this time even if the kernel didn't change */
   UPGRADE_REBOOT: `${LABEL_DOMAIN}/upgrade-reboot`,
+  /**
+   * Node, with upgrade-now: build this branch/tag of the upgrade repo instead
+   * of its default branch (a canary). Copied to the Lease, where it makes the
+   * holder keep the Lease after a successful upgrade (see upgrade.ts finish).
+   */
+  UPGRADE_REF: `${LABEL_DOMAIN}/upgrade-ref`,
 } as const;
 
 export type Phase = "upgrading" | "rebooting" | "held";
@@ -39,6 +45,20 @@ export type Mode = "dry-run" | "active";
 
 export function parseMode(v: string | undefined): Mode {
   return v === "active" ? "active" : "dry-run";
+}
+
+/**
+ * A branch or tag name the upgrade may build (seed.loom.farm/upgrade-ref).
+ * Names only, never a commit hash: GitHub serves any commit of the fork
+ * network under the parent repo, while branch/tag names resolve in the repo
+ * itself. Same rule as seed-upgrade.sh, which checks again.
+ */
+export function validUpgradeRef(v: string | undefined): boolean {
+  return typeof v === "string"
+    && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(v)
+    && !/^[0-9a-f]{7,40}$/.test(v)
+    && !v.includes("..") && !v.includes("//")
+    && !v.endsWith("/") && !v.endsWith(".") && !v.endsWith(".lock");
 }
 
 // --- Lease ---
