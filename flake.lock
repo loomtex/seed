@@ -68,16 +68,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1795149671,
-        "narHash": "sha256-neirXcEFYorSVr43b1uWsjjZ/9YJFcHDWYObvRG3cl0=",
+        "lastModified": 1797018557,
+        "narHash": "sha256-Slz9CjGmBaJ1t2G/4MIEaMebZY6IyOKgcS7bSbdettw=",
         "owner": "joshperry",
         "repo": "nix-snapshotter",
-        "rev": "059c931452362291f543b1e79be2c9cb319cf76d",
+        "rev": "eebe032c98d17d079febb120da19170f68a6f66c",
         "type": "github"
       },
       "original": {
         "owner": "joshperry",
-        "ref": "k3s-1.35-support",
+        "ref": "k3s-1.36-support",
         "repo": "nix-snapshotter",
         "type": "github"
       }

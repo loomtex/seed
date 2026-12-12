@@ -326,11 +326,13 @@ in {
       token = lib.mkIf (cfg.token != "") cfg.token;
       tokenFile = lib.mkIf (cfg.tokenFile != null) (toString cfg.tokenFile);
 
-      # Kata runtime registration in containerd
-      containerdConfigTemplate = ''
+      # Kata runtime registration in containerd (config version 3: k3s
+      # renders config-v3.toml.tmpl ahead of the legacy config.toml.tmpl,
+      # and its v3 "base" carries the nix snapshotter section).
+      containerdConfigTemplateV3 = ''
         {{ template "base" . }}
 
-        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes."kata"]
+        [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.kata]
           runtime_type = "${hypervisorRuntime}"
           privileged_without_host_devices = true
           pod_annotations = ["io.katacontainers.*", "seed.loom.farm/tpm-*"]
@@ -398,6 +400,12 @@ in {
         echo "All k8s services applied successfully"
       '';
     };
+
+    # The v2 template the k3s module linked before the move to v3. k3s would
+    # ignore it (v3 wins), but it points at a store path that will be GC'd.
+    systemd.tmpfiles.rules = [
+      "r /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl"
+    ];
 
     # k3s service: kata + hypervisor in PATH, device access, service ordering
     systemd.services.k3s = {
