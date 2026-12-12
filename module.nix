@@ -127,8 +127,12 @@ in {
       disableDefaults = lib.mkOption {
         type = lib.types.listOf (lib.types.enum [
           "traefik" "servicelb" "metrics-server" "coredns" "local-storage" "network-policy"
+          "gateway-api-crd"
         ]);
-        default = [ "traefik" "servicelb" "metrics-server" ];
+        # gateway-api-crd: bundled from k3s 1.37.2; nixpkgs' k3s doesn't embed
+        # its chart, so its helm-install job would 404 forever. Seed brings
+        # what the cluster needs itself rather than k3s' bundles.
+        default = [ "traefik" "servicelb" "metrics-server" "gateway-api-crd" ];
         description = "k3s components to disable (server role only). Keeps the cluster minimal — add back what you need.";
       };
 
