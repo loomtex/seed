@@ -6,7 +6,7 @@
     # age + age-plugin-tpm are held here, see overlays.default.
     nixpkgs-26-05.url = "github:nixos/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f";
     nix-snapshotter = {
-      url = "github:joshperry/nix-snapshotter/k3s-1.36-support";
+      url = "github:joshperry/nix-snapshotter/k3s-1.37-support";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     sops-nix = {
