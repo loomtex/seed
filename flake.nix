@@ -503,16 +503,6 @@
         ];
       };
 
-      # swtpm image (existing, for TPM pods)
-      swtpmImage = pkgs.nix-snapshotter.buildImage {
-        name = "seed-swtpm";
-        resolvedByNix = true;
-        copyToRoot = pkgs.runCommand "swtpm-rootfs" {} ''
-          mkdir -p $out/{tmp,nix/store,run}
-        '';
-        config.entrypoint = [ "${pkgs.swtpm-seed}/bin/swtpm" ];
-      };
-
       # Pool VM initramfs: cpio+gzip initramfs for snapshot-based nix eval/build VMs
       poolVmInitramfs = pkgs.runCommand "pool-vm-initramfs" {
         nativeBuildInputs = [ pkgs.cpio ];

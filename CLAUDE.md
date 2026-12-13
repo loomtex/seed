@@ -295,7 +295,7 @@ All LoadBalancer services are annotated with `metallb.universe.tf/address-pool: 
 
 Each TPM instance gets a vTPM device (`/dev/tpm0`, TPM 2.0 CRB) backed by an swtpm on the host, so instances decrypt their secrets with standard sops-nix + age-plugin-tpm. Since 2026-11-01 the **Kata shim owns swtpm** (one per sandbox, started before CLH, state on CephFS): the next two sections have the runtime and controller sides. `seed.controller.swtpmEnabled` (`SEED_SWTPM_ENABLED`) turns it on for all instances.
 
-**Kata patches**: `patches/kata-tpm-socket.patch` adds the CLH TPM plumbing to Kata's Go runtime (`TpmSocket` in `HypervisorConfig`, `vmconfig.Tpm` in `clh.go`, the `io.katacontainers.config.hypervisor.tpm_socket` annotation); `patches/kata-shim-swtpm.patch` builds on it so the shim starts swtpm itself and points CLH at its socket. The controller never sets `tpm_socket` (it strips a leftover one from old Deployments, `manifests.ts`); `packages.swtpmImage` is a leftover of the retired swtpm-pod design and nothing deploys it.
+**Kata patches**: `patches/kata-tpm-socket.patch` adds the CLH TPM plumbing to Kata's Go runtime (`TpmSocket` in `HypervisorConfig`, `vmconfig.Tpm` in `clh.go`, the `io.katacontainers.config.hypervisor.tpm_socket` annotation); `patches/kata-shim-swtpm.patch` builds on it so the shim starts swtpm itself and points CLH at its socket. The controller never sets `tpm_socket` (it strips a leftover one from old Deployments, `manifests.ts`).
 
 **Instance-side** (`instance-base.nix`):
 - `age`, `age-plugin-tpm`, `tpm2-tools`, `sops` in system packages

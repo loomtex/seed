@@ -146,7 +146,7 @@ The controller reconciles instance definitions into running Kata pods. It evalua
 | `seed.controller.enable` | bool | `false` | Enable the controller |
 | `seed.controller.flakeUri` | str | required | Flake URI with `seeds.*` outputs |
 | `seed.controller.ipv4Address` | str | `""` | Reserved IPv4 for LoadBalancer services |
-| `seed.controller.swtpmImage` | str | `""` | swtpm OCI image store path (enables vTPM) |
+| `seed.controller.swtpmEnabled` | bool | `true` | vTPM for every instance (swtpm run by the Kata shim, state on CephFS) |
 
 ## VM testing
 
