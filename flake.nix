@@ -170,7 +170,7 @@
       # 1.4. The patched build reads p256tag and p256tagv2 and writes
       # p256tagv2 for age1tpm1 recipients too. Drop the patch for a release
       # that has the fix, after re-running the compat matrix
-      # (infra/crypto-toolchain.md, "Carrying an unmerged upstream patch").
+      # (infra/narratives/crypto-toolchain.md, "Carrying an unmerged upstream patch").
       age-plugin-tpm = prev.age-plugin-tpm.overrideAttrs (old: {
         pname = "age-plugin-tpm-p256tagv2";
         patches = (old.patches or []) ++ [ ./patches/age-plugin-tpm-p256tagv2.patch ];

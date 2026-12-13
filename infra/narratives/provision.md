@@ -1,34 +1,14 @@
-# Seed Infrastructure State Model
+# Provisioning
 
-This document defines the lifecycle states for seed infrastructure resources.
-It is the agent's primary reference for understanding what exists, what should
-exist, and how to get from here to there.
+The lifecycle states of a seed cluster's resources (VPC, reserved IPs,
+stake, puncher, nodes, Ceph secrets), how to detect each and how to move
+between them: building a cluster, adding or replacing a node, recovering
+one. Read `README.md` first (ground rules, roles, access, the state file).
 
-## Living Document
-
-**This is a living document.** The provisioning agent should actively improve it
-while working. When you encounter:
-
-- A state transition that needs an intermediate step → split it
-- Detection logic that doesn't work in practice → fix the detection rule
-- A transition whose prerequisites are incomplete → add the missing guards
-- Steps that are misleadingly worded → reword them
-- States that should be combined → merge them
-
-After each provisioning run, review what went well and what was confusing.
-Propose edits back — the goal is to make deterministic infrastructure
-management as easy as possible for any agent reading this document.
-
-## State File
-
-Runtime state is tracked in `.state/atl1.md` (checked into git).
-The agent writes Vultr IDs, IPs, current states, and notes there, then
-commits the update alongside any infrastructure changes. This gives:
-- **Human readability**: Josh can glance at it to see cluster status
-- **Git history**: Natural audit trail of infrastructure changes
-- **Agent startup**: Reads current state without probing everything from scratch
-
-If the state file is stale or missing, probe Vultr API + SSH to reconstruct.
+Names below are placeholders for the cluster's values: `<cluster>` (the key
+in `cluster.nix`), `<node>` / `<hostname>`, `<puncher>` (its name and VPC IP
+come from `cluster.nix`, `puncher.name` / `puncher.vpcIp` / `puncher.tangPort`),
+`<stake>`.
 
 ## Resource States
 
@@ -67,7 +47,7 @@ absent → allocated
     4. Update source files with allocated IPs:
        - instances/dns.nix: NS/A/AAAA glue records
        - flake.nix: seed.ipv6.block
-       - infra/machines/atl/seed-atl1-1/configuration.nix: controller.ipv4Address, controller.ipv6Block
+       - the controller node's configuration.nix: controller.ipv4Address, controller.ipv6Block
     5. Commit and push (IPs must be in configs BEFORE node builds)
   notes: Reserve IPs BEFORE building any node closures — the controller
          config references these IPs, and DNS zone records include them.
@@ -143,14 +123,14 @@ ssh-ready → ready
          The kexec config has no bootloader and no disk layout.
 ```
 
-### Puncher (puncher-atl1-1)
+### Puncher
 
 | State | Detection |
 |-------|-----------|
 | `absent` | No Vultr instance with this label/ID |
 | `created` | Instance exists |
 | `ssh-ready` | SSH to root@IP succeeds (Debian) |
-| `nixos-installed` | SSH as ada, hostname = `puncher-atl1-1` |
+| `nixos-installed` | SSH as ada, hostname = `<puncher>` |
 | `tang-ready` | `curl http://<vpcIp>:<tangPort>/adv` returns JSON |
 
 **Transitions:**
@@ -168,7 +148,7 @@ ssh-ready → nixos-installed
   action: FROM STAKE (via agent forwarding) — SSH to stake with -A, then run:
     ssh -A ada@<stake>
     sudo SSH_AUTH_SOCK=$SSH_AUTH_SOCK nix run nixpkgs#nixos-anywhere -- \
-      --flake 'github:loomtex/seed?dir=infra#puncher-atl1-1' \
+      --flake 'github:loomtex/seed?dir=infra#<puncher>' \
       --target-host root@<ip> --build-on local
   notes: --build-on local means stake builds (16GB RAM, S3 cache), then
          pushes the closure to the puncher. The puncher only has 2GB RAM
@@ -209,7 +189,7 @@ absent → created
          BM iPXE netboot is BIOS-only on Vultr
          Prefer VPC at creation. Hot-attach works for BMs (verified):
          NIC gets carrier, but only has link-local IP. Must manually
-         assign 10.0.0.x/24 for VPC connectivity. Tang reachable.
+         assign an address in the VPC subnet for VPC connectivity. Tang reachable.
          IMPORTANT: Vultr BMs only PXE boot ONCE after provisioning.
          A normal reboot boots from disk, not PXE. To force PXE boot
          again, use the Vultr "reinstall" API with the iPXE script:
@@ -254,12 +234,13 @@ keys-enrolled → nixos-installed
     Phase 2: Configure S3 binary cache + swap overlay to disk
       SSH to root@<ip>, then:
       a. Swap nix store overlay from tmpfs to disk:
-         Use the Ceph OSD disk (ata-4) for the overlay, NOT the OS disk (ata-5).
-         Disko formats ata-5 — using ata-4 avoids destroying the nix store during disko.
+         Use the Ceph OSD disk (cluster.nix ceph.osdDevice; ata-4 on the
+         vbm-6c-32gb plan) for the overlay, NOT the OS disk (ata-5 there).
+         Disko formats the OS disk; the OSD disk keeps the nix store alive through disko.
          Device names (sda/sdb) are non-deterministic; use by-path to identify:
            ls -la /dev/disk/by-path/ | grep ata   # find ata-4 → /dev/sdX
          Then:
-           OVERLAY_DISK=/dev/disk/by-path/pci-0000:00:17.0-ata-4  # Ceph OSD disk
+           OVERLAY_DISK=<the node's ceph.osdDevice from cluster.nix>  # the Ceph OSD disk
            mkfs.ext4 -F $OVERLAY_DISK
            mkdir -p /mnt/disk
            mount $OVERLAY_DISK /mnt/disk
@@ -289,8 +270,8 @@ keys-enrolled → nixos-installed
          Ceph bootstrap will reformat ata-4 later — this is a temporary overlay.
       b. Write /root/.aws/credentials:
          [default]
-         aws_access_key_id = <from seed-system-atl1.yaml>
-         aws_secret_access_key = <from seed-system-atl1.yaml>
+         aws_access_key_id = <from seed-system-<cluster>.yaml>
+         aws_secret_access_key = <from seed-system-<cluster>.yaml>
       c. Write /root/.config/nix/nix.conf:
          experimental-features = nix-command flakes
          extra-substituters = s3://seed-nix-cache?endpoint=atl2.vultrobjects.com&region=us-east-1&profile=default
@@ -327,8 +308,8 @@ keys-enrolled → nixos-installed
            --flake "github:loomtex/seed?dir=infra#<hostname>" root@<ip> \
            --disk-encryption-keys /tmp/disk-password /tmp/disk-password
       e. Create Clevis JWE (Tang must be reachable over VPC from node):
-         Get Tang thumbprint: ssh root@<ip> 'jose jwk thp -i <(curl -sfS http://10.0.0.1:7654/adv | jq ".payload" -r | base64 -d | jq ".keys[0]")'
-         Create JWE: ssh root@<ip> 'echo -n <passphrase> | clevis encrypt tang '"'"'{"url":"http://10.0.0.1:7654","thp":"<thumbprint>"}'"'"' > /mnt/boot/secrets/clevis-cryptroot.jwe'
+         Get Tang thumbprint: ssh root@<ip> 'jose jwk thp -i <(curl -sfS http://<puncher vpcIp>:<tangPort>/adv | jq ".payload" -r | base64 -d | jq ".keys[0]")'
+         Create JWE: ssh root@<ip> 'echo -n <passphrase> | clevis encrypt tang '"'"'{"url":"http://<puncher vpcIp>:<tangPort>","thp":"<thumbprint>"}'"'"' > /mnt/boot/secrets/clevis-cryptroot.jwe'
          (mkdir -p /mnt/boot/secrets first; set chmod 600)
       f. Copy extra-files into /mnt:
          scp -r /tmp/<hostname>-extra/* root@<ip>:/mnt/
@@ -364,7 +345,7 @@ luks-locked → running
          append-initrd-secrets embeds it into the initrd at switch/install time.
          The JWE is Tang-encrypted — useless without VPC access to Tang.
          If JWE was not created during provisioning, create it after manual unlock:
-         echo -n <passphrase> | clevis encrypt tang '{"url":"http://10.0.0.1:7654","thp":"<thumbprint>"}' \
+         echo -n <passphrase> | clevis encrypt tang '{"url":"http://<puncher vpcIp>:<tangPort>","thp":"<thumbprint>"}' \
            | sudo tee /boot/secrets/clevis-cryptroot.jwe > /dev/null
          sudo chmod 600 /boot/secrets/clevis-cryptroot.jwe
          sudo nixos-rebuild boot --flake "github:loomtex/seed?dir=infra#<hostname>" --refresh
@@ -396,15 +377,15 @@ k3s-joined → healthy
 ### Ceph Secrets
 
 Ceph auth keys must be generated once per cluster before nodes are built.
-The keys live in `secrets/seed-system-atl1.yaml` (accessible to all nodes) and
+The keys live in `secrets/seed-system-<cluster>.yaml` (accessible to all nodes) and
 the fsid lives in `cluster.nix`. All Ceph daemon bootstrap (MON, MGR, OSD)
 is automated by oneshot services in `profiles/seed-ceph.nix` — this section
 covers only the one-time secret generation.
 
 | State | Detection |
 |-------|-----------|
-| `absent` | `sops -d secrets/seed-system-atl1.yaml` has no `ceph` key |
-| `generated` | `sops -d secrets/seed-system-atl1.yaml` contains `ceph.mon-key` and `ceph.admin-key` |
+| `absent` | `sops -d secrets/seed-system-<cluster>.yaml` has no `ceph` key |
+| `generated` | `sops -d secrets/seed-system-<cluster>.yaml` contains `ceph.mon-key` and `ceph.admin-key` |
 
 **Transitions:**
 ```
@@ -418,8 +399,8 @@ absent → generated
        nix-shell -p ceph --run 'ceph-authtool --gen-print-key'  (run twice: mon + admin)
     3. Add to sops secrets:
        sops --set '["ceph"] {"mon-key": "<mon-key>", "admin-key": "<admin-key>"}' \
-         secrets/seed-system-atl1.yaml
-    4. Verify: sops -d secrets/seed-system-atl1.yaml | grep -A2 ceph
+         secrets/seed-system-<cluster>.yaml
+    4. Verify: sops -d secrets/seed-system-<cluster>.yaml | grep -A2 ceph
     5. Commit and push (keys must be in secrets BEFORE node builds)
   notes: Keys are base64-encoded with ceph's internal format (type + timestamp
          + length + random bytes). MUST use ceph-authtool, not raw random.
@@ -448,25 +429,12 @@ The clusterInit node must be running before others can join.
 Non-init nodes can be provisioned in parallel.
 After the first node is healthy, attach the reserved IPv4 to it.
 
-## Tools Available
-
-The agent has these tools for infrastructure operations:
-
-- **Vultr API**: `VULTR_API_KEY_FILE` at `/run/secrets/ada/vultr-api-key` (on signi)
-  - Or via helper: `nix run .#vultr -- <command>`
-- **SSH**: Agent has ed25519 key, targets authorize ada@signi
-- **nixos-anywhere**: Remote NixOS installation over SSH
-- **sops/age**: Secret encryption/decryption
-- **ssh-to-age**: SSH pubkey → age recipient conversion
-- **clevis/jose**: LUKS Tang binding
-- **kubectl**: Kubernetes cluster management (via k3s kubeconfig)
-
 ## Recovery
 
 If the state file is lost, reconstruct by:
 1. `nix run .#vultr -- list vms` and `list bms` to find resources
 2. SSH to each to determine its state
-3. Write findings to `.state/atl1.md`
+3. Write findings to `.state/<cluster>.md`
 
 If a node is stuck in a bad state, the safest recovery is usually:
 1. Destroy the Vultr resource

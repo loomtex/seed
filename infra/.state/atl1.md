@@ -1,7 +1,29 @@
 # ATL1 Cluster State
 
-Current state of the ATL1 seed cluster infrastructure.
-Updated by the provisioning agent after each transition.
+Current state of the ATL1 seed cluster. Updated by the agent after each
+transition; the narratives in `infra/narratives/` refer to these facts by
+name instead of hard-coding them.
+
+## Cluster facts
+
+| Fact | Value |
+|------|-------|
+| Cluster key (`cluster.nix`) | `atl1` (Vultr region `atl`) |
+| Time zone | America/Denver (node journals are local time) |
+| Nightly upgrade windows | 04:00-05:40 local (agent schedule; only windows that start while the agent runs fire) |
+| Controller node | seed-atl1-1 |
+| clusterInit node | seed-atl1-1 (etcd snapshots in `/var/lib/rancher/k3s/server/db/snapshots/`) |
+| Canary (node changes) | seed-atl1-3 |
+| Build node | seed-atl1-2 |
+| Rolling order | seed-atl1-3 (canary), seed-atl1-2, seed-atl1-1 |
+| Access | `ssh seed-atl1-1` / `-2` / `-3`, `ssh stake` from signi |
+| Root flake namespace | `s-gaydazldmnsg` (instances dns, gateway, postgres, sandbox, shell, silo, social, web, zitadel) |
+| Instances with sops secrets | dns, silo |
+| Demo instances (safe to restart, TPM verify mode) | `hello` in `s-heytkndeme4t` (flake seed-demo), `shoot-demo` in `s-gi2wizddgm3w` |
+| Tenant flakes (own seed pin) | seed-demo, shoot-demo: `ssh://silo.loom.farm/<name>`, checkouts in `~/projects/<name>` |
+| DNS zones | `loom.farm`, `seed-demo.online` (~20 SeedDNSRecords) |
+| Public endpoints to check | `https://loom.farm`, `https://social.loom.farm`, `https://silo.loom.farm`, `https://seed-demo.online`, `https://id.loom.farm/debug/healthz` (IPv6 only while the reserved IPv4 is unattached) |
+| Pool manager | DaemonSet, hostNetwork, port 9877, host state dir `/var/lib/seed-pool` |
 
 ## VPC
 
@@ -86,9 +108,10 @@ Updated by the provisioning agent after each transition.
 | iPXE script | ba746a49-9b1b-403f-be65-98295a47b661 |
 | Notes | k3s server, LUKS+Clevis, dual-stack. k3s+ceph running. |
 
-## Upgrades
+## Change log
 
-Run log for `upgrades.md`: one row per upgrade, newest last.
+One row per node, platform or crypto change (`infra/narratives/`), newest
+last.
 
 | Date | Change | Master | Canary | Snapshot | Notes |
 |------|--------|--------|--------|----------|-------|
@@ -98,4 +121,5 @@ Run log for `upgrades.md`: one row per upgrade, newest last.
 | 2026-12-12 | k3s 1.36.6 → 1.37.2 (etcd 3.6 → 3.7.1), `--disable gateway-api-crd` | 8d02fa3 | atl1-3 via agent `upgrade-ref`, run twice (10dca0d, then f4ab512 after annotate + Lease delete); switch, Lease held; smoke 3/3, TPM demo instances OK both runs | pre-k3s-1-37-seed-atl1-1-1797110841 | Fork VM tests run by hand on atl1-2 (pass). k3s 1.37.2 bundles gateway-api-crd but nixpkgs k3s lacks its chart (helm-install 404 loop); disabled per Josh, removed cleanly. Switch path, no reboots; done 2026-12-12 22:19Z (atl1-2 22:13Z, atl1-1 22:19Z), etcd cluster version 3.7 at 22:17Z. Production flake reconcile failing independently (sops-nix buildGo125Module) |
 | 2026-12-13 | age-plugin-tpm p256tagv2, phase 1 (guests): 1.0.1 + PR #52 patch in instance-base only (`crypto-toolchain.md`) | d6dc2e2, bd4058f | none (guest-only; node toplevels unchanged) | — | Compat matrix on a scratch copy of dns's TPM + dns/silo sops-install-secrets with the patched plugin, all pass. Root instances generation 1619400ccb09 02:55Z: 9/9 Ready, 0 restarts, EST re-enroll + identity reuse on all; DNS Held ~2 min during dns restart, then 20/20 Synced. Tenant flakes seed-demo 8af87f1, shoot-demo 793038b (seed bd4058f, also 26.05 → 26.11): both OK. All 11 TPM instances on the patched plugin |
 | 2026-12-13 | age-plugin-tpm p256tagv2, phase 2 (encryptors): overlay age 1.4.0 + patched plugin everywhere, drop nixpkgs-26-05 | 9408835, 8a1220b | atl1-1 (controller node) via agent `upgrade-ref`, switch, Lease held: atl1-2/3 toplevels identical to running, so a non-controller canary would test nothing (Josh OK'd). Controller rolled with age 1.4.0 + patched plugin; hello + shoot-demo restarted, EST certs issued 03:17:45Z, multi-user, 0 restarts | — | tpm-backfill VM test pass on age 1.4.0 + patched. atl1-1 closure: age/plugin swap, 26.05 runtime dropped (-46.9 MiB), same kernel/initrd. Done 2026-12-13 03:21Z: all nodes = master toplevels, no further rolls needed; root instances generation 67492448b63c 9/9 Ready 0 restarts, EST re-enroll + identity reuse on all, 20/20 SDR Synced, HEALTH_OK. zitadel's first start hit its systemd start timeout during migration verification (postgres restarting alongside), up on the automatic retry |
-| 2026-12-13 | Pool VM fixes: resume before hotplug (restored guest's TSC clock leap vs ACPI hotplug AML loop timeout), init race, poweroff, guest console capture, CONNECT deadline 30 s, controller pool timeout | | atl1-1 (controller node) via agent `upgrade-ref` (platform-only change: atl1-2/3 toplevels identical), run twice (4f454e4, then 567a8be); pool managers + controller rolled, startup reconciles of all 3 flakes OK through the new pools | — | Repro on atl1-2/3 with hand-run pool managers: old ordering on 6 h-old snapshots ~1-8% stuck (AE_AML_LOOP_TIMEOUT in guest log); new ordering 0 in 600 (real 6 h snapshot) and 0 in 1000 (snapshots fake-aged 3 h by patching the guest timekeeper's cycle_last); control with old ordering + new init: misses recovered by the PCI-rescan fallback. Accidentally restarted atl1-2's production pool manager once (pkill pattern), recovered in seconds |
+| 2026-12-13 | Pool VM fixes: resume before hotplug (restored guest's TSC clock leap vs ACPI hotplug AML loop timeout), init race, poweroff, guest console capture, CONNECT deadline 30 s, controller pool timeout | a48d654 | atl1-1 (controller node) via agent `upgrade-ref` (platform-only change: atl1-2/3 toplevels identical), run twice (4f454e4, then 567a8be); pool managers + controller rolled, startup reconciles of all 3 flakes OK through the new pools | — | Repro on atl1-2/3 with hand-run pool managers: old ordering on 6 h-old snapshots ~1-8% stuck (AE_AML_LOOP_TIMEOUT in guest log); new ordering 0 in 600 (real 6 h snapshot) and 0 in 1000 (snapshots fake-aged 3 h by patching the guest timekeeper's cycle_last); control with old ordering + new init: misses recovered by the PCI-rescan fallback. Accidentally restarted atl1-2's production pool manager once (pkill pattern), recovered in seconds |
+| 2026-12-13 | Controller: retries honor the apiserver's Retry-After (429 "storage is (re)initializing" bursts during deploys), status writes retried (SDR, SeedDomain, SeedFlake), DNS pass aborts instead of guessing, sweep needs two passes; NameSilo client paced (≥1.1 s), budgeted (30/h), cached, key-scrubbed | bf82bed | atl1-1 (controller node) via `upgrade-ref` (platform-only); controller restarted, 3 startup reconciles at unchanged generations, DNS 20/20 Synced, no sweeps | — | Done 05:11Z: webhook reconcile no-op, all nodes = master. 429 root cause unconfirmed (not watch-cache re-creation: apiserver_watch_cache_initializations_total = 1 for seed CRDs). First live NameSilo call via the new client: daily domain refresh ~19:53Z |

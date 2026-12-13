@@ -1,98 +1,15 @@
-# Seed Cluster Upgrades
+# Node Changes
 
-How to take a change that touches the running nodes (a nixpkgs bump, a k3s
-minor, a kernel, Kata or the guest kernel, the host agent, Ceph clients) from
-a branch to every node, safely, one node at a time.
+How to take a change to what the nodes run (a nixpkgs bump, a k3s minor, a
+kernel, Kata or the guest kernel, Ceph clients, host NixOS config) from a
+branch to every node, safely, one node at a time. Read `README.md` first:
+ground rules, roles (canary, build node, controller node, rolling order),
+access, and the cluster's state file. The per-node mechanics (build, kernel
+compare, switch or reboot, drain, Ceph noout, health gate) are the upgrade
+agent's; this is the process around it.
 
-This is a narrative for an agent to follow, not a script. Each upgrade is
-different (the 26.11 move hit a guest-kernel bug, the Ceph key rotation
-needed new client entities, k3s 1.36 changed the containerd config format),
-so it records the reasoning, the checks and the known-good commands, and you
-apply judgment. The per-node mechanics (build, kernel compare, switch or
-reboot, drain, Ceph noout, health gate) are code: the upgrade agent in the
-host-agent DaemonSet. Read the root `CLAUDE.md` "Node upgrades" section before
-starting; this document is the process around it.
-
-## Living document
-
-Same rule as `states.md`: improve this file while you work. When a step is
-wrong, missing, vague, or a command doesn't work as written, fix it here in
-the same branch as the upgrade, and say so in your report. A step you had to
-work out yourself is a step the next run shouldn't have to.
-
-## Ground rules
-
-- **Approval gates.** Pushing to `master` changes production (the upgrade
-  agent rolls master nightly, and the silo webhook redeploys instances).
-  Never push to master unless the operator (Josh) has approved this upgrade
-  going to master; if your instructions don't say so, stop at
-  `canary-verified` and report. Everything before that (work branch, builds,
-  canary) is yours to do.
-- **Branches.** Work on a branch named for the change (e.g. `k3s-1.37`).
-  Push work branches to the `github` remote only: a push to `origin` (silo)
-  fires the production webhook. Master goes to `origin` (silo + GitHub).
-- **Commits** are GPG-signed (`git commit -S`) and end with
-  `Co-Authored-By: Joshua Perry <josh@6bit.com>`.
-- **Never** run `nixos-rebuild switch` by hand on a node, or start
-  `seed-upgrade.service` directly: both bypass the Lease. The canary goes
-  through the agent too (`upgrade-ref`, below).
-- **Stop and ask** (report back; don't improvise) when: the agent holds
-  with a Warning (`UpgradeHeld`), a production pod doesn't come back, Ceph
-  isn't HEALTH_OK afterwards, a rollback looks necessary, or the change does
-  something you can't explain from its diff.
-
-## Access and environment
-
-- `ssh seed-atl1-1` / `-2` / `-3` from signi. `kubectl` works on every node
-  (`/etc/rancher/k3s/k3s.yaml`). When a node is the one upgrading, run
-  kubectl from another one.
-- Nodes can't reach each other by hostname (no `nix copy` between them).
-  Every node pulls from the S3 binary cache, so a build on one node warms
-  the rest.
-- `sudo` on the nodes is plain sudo (no `--why`). Ceph: `sudo
-  /run/current-system/sw/bin/ceph ...`.
-- Build on nodes with `--option builders ""` (the build pool otherwise
-  forwards builds back and deadlocks) and `--option eval-cache false`.
-- Long jobs (builds, waits) run detached on the node and write a result
-  file; poll it with a fresh ssh each time rather than holding one ssh open:
-  ```bash
-  ssh -n seed-atl1-2 'mkdir -p ~/build/<job> && cd ~/build/<job> && rm -f rc &&
-    (setsid nohup bash -c "<command> > out 2> log; echo \$? > rc" >/dev/null 2>&1 < /dev/null &)'
-  ssh -n seed-atl1-2 'cat ~/build/<job>/rc 2>/dev/null'   # empty = still running
-  ```
-  The `<command>` sits inside three layers of quoting (local single quotes,
-  remote double quotes, `bash -c`); anything with its own quotes or
-  redirections (a loop, `--option builders ""`) breaks silently or with an
-  "unexpected EOF". For more than one command, write a script to the node
-  first and run that:
-  ```bash
-  ssh seed-atl1-2 'mkdir -p ~/build/<job> && cat > ~/build/<job>/run.sh' <<'EOF'
-  ...commands, exit non-zero on failure...
-  EOF
-  ssh -n seed-atl1-2 'cd ~/build/<job> && rm -f rc &&
-    (setsid nohup bash -c "bash run.sh > out 2> log; echo \$? > rc" >/dev/null 2>&1 < /dev/null &)'
-  ```
-- `pkill -f <pattern>` over ssh matches the remote shell's own command
-  line if the pattern appears in it; use a bracket trick (`"[k]136build"`).
-- Tools inside `systemd-run` units don't have the system PATH; use full
-  paths (`/run/current-system/sw/bin/...`).
-- Watching upgrade events: event names have random suffixes and the API
-  lists them by name, so **sort by time** before taking the latest:
-  ```bash
-  kubectl get events -n default --field-selector involvedObject.name=<node> -o json |
-    jq -r '[.items[] | select(.reason | startswith("Upgrade"))]
-           | sort_by(.lastTimestamp // .eventTime, (.metadata.resourceVersion | tonumber))
-           | .[] | "\(.lastTimestamp) \(.reason) \(.message)"' | tail -5
-  ```
-  Earlier runs' events stay listed (an hour or more), so only count
-  events newer than your annotate. A canary's `UpgradeComplete` and
-  `UpgradeCanaryHolding` land in the same second and may print in either
-  order; the Lease (`upgrade-phase=held`) is the tie-breaker.
-  Terminal events: `UpgradeComplete`, `UpgradeFailed`, `UpgradeHeld`,
-  `UpgradeCanaryHolding`, `UpgradeSkipped`, `UpgradeRejected`,
-  `UpgradeLeaseUnavailable`. Also watch the Lease
-  (`kubectl get lease node-upgrade -n seed-system -o yaml`: holder,
-  `upgrade-phase`, `upgrade-hold-reason`).
+If the branch changes only the controller node's system, it's a platform
+change: follow `platform-change.md` instead (decided at `prepared`).
 
 ## States
 
@@ -123,25 +40,26 @@ column), not from memory: an upgrade can span sessions.
 ### planned → prepared
 
 1. Branch, commit, push to `github`: `git push github <branch>`.
-2. Build every node's toplevel from the pushed branch on atl1-2 (detached,
-   see above), one after another:
+2. On the build node (detached, `README.md`), build every node's toplevel
+   from the pushed commit, one after another:
    ```bash
    nix build --option builders "" --option eval-cache false --no-link --print-out-paths \
-     "github:loomtex/seed/<commit>?dir=infra#nixosConfigurations.seed-atl1-N.config.system.build.toplevel"
+     "github:loomtex/seed/<commit>?dir=infra#nixosConfigurations.<node>.config.system.build.toplevel"
    ```
-   Use the pushed commit hash rather than the branch name: nix caches what
-   a `github:` branch ref resolves to (tarball-ttl, ~1 h), so after a
-   second push a branch-name build can silently build the old commit (or
-   add `--refresh`). The canary itself takes the branch name; the agent's
-   unit refreshes.
-   Building from GitHub (not an rsync of a working tree) tests exactly what
-   the agent will build, and pushes everything to the cache so each node's
-   own build later is mostly substitution. atl1-1's closure includes the
-   controller images and takes longest.
-3. Look at the closure diff for the canary node, on that node. The path
-   was built on atl1-2, so realise it from the cache first:
+   (the commit hash, not the branch name: `README.md`). The canary itself
+   takes the branch name; the agent's unit refreshes. The builds push
+   everything to the cache, so each node's own build later is mostly
+   substitution. The controller node's closure includes the controller
+   images and takes longest.
+3. **Decide the path.** Compare each built path with what that node runs
+   (`ssh -n <node> 'readlink -f /run/current-system'`):
+   - a node other than the controller node differs → continue here
+   - only the controller node differs → `platform-change.md`
+   - none differs → nothing to roll on the nodes (instance-only, or docs)
+4. Look at the closure diff for the canary, on the canary. The path was
+   built on the build node, so realise it from the cache first:
    ```bash
-   ssh -n seed-atl1-3 'P=<built path>; nix-store -r $P >/dev/null &&
+   ssh -n <canary> 'P=<built path>; nix-store -r $P >/dev/null &&
      nix run nixpkgs#nvd -- diff /run/current-system $P;
      for f in kernel initrd; do [ "$(readlink /run/current-system/$f)" = "$(readlink $P/$f)" ] && echo "$f same"; done'
    ```
@@ -162,19 +80,19 @@ All must hold (from any node):
 ### preflighted → snapshotted (k3s, etcd, or anything that can't simply be switched back)
 
 ```bash
-ssh -n seed-atl1-1 'sudo k3s etcd-snapshot save --name pre-<change>'
+ssh -n <clusterInit node> 'sudo k3s etcd-snapshot save --name pre-<change>'
 ```
 Record the snapshot name in the run log. It lands in
-`/var/lib/rancher/k3s/server/db/snapshots/` on atl1-1 (persistent).
+`/var/lib/rancher/k3s/server/db/snapshots/` on that node (persistent).
 
 ### → canary-running
 
-The canary is seed-atl1-3 (not the controller node, not the cluster-init
-node). The agent builds the branch instead of master and, on success, keeps
-the Lease so nothing else upgrades while you verify:
+Run it on the canary (`README.md`, Roles; the state file's Cluster facts
+names it). The agent builds the branch instead of master and, on success,
+keeps the Lease so nothing else upgrades while you verify:
 
 ```bash
-kubectl annotate node seed-atl1-3 --overwrite \
+kubectl annotate node <canary> --overwrite \
   seed.loom.farm/upgrade-ref=<branch> seed.loom.farm/upgrade-now=true
 ```
 Both annotations in one command, so the agent sees them together. It
@@ -187,23 +105,13 @@ A failure releases the Lease like any failed upgrade (`UpgradeFailed`): read
 Requires the canary node's own system to already have upgrade-ref support
 in `seed-upgrade.sh` (rolled out 2026-12; true for all nodes since then).
 
-**When only the controller node changes** (seed platform changes: controller
-or host-agent images, the controller Deployment's env such as EST's
-`PATH`), the non-controller nodes' toplevels come out identical to what
-they run (`readlink -f /run/current-system` = the built path at
-`prepared`), and a canary there tests nothing. With the operator's OK,
-canary the controller node itself (same `upgrade-ref` annotations; run
-kubectl from another node) and verify what it reconciles onto the cluster.
-2026-12-13 age 1.4 phase 2 did this. Known gap: node (NixOS/k8s) changes and
-seed platform changes need separate paths in this narrative.
-
 **Re-running the canary** (a fix pushed to the branch after a canary,
-while the canary still holds the Lease): go back to `prepared` (build all
-three nodes from the new commit, closure diff on the canary against its
-*current* system, which is the old branch commit). Then annotate first,
-delete the Lease second:
+while the canary still holds the Lease): go back to `prepared` (build every
+node from the new commit, closure diff on the canary against its *current*
+system, which is the old branch commit). Then annotate first, delete the
+Lease second:
 ```bash
-kubectl annotate node seed-atl1-3 --overwrite \
+kubectl annotate node <canary> --overwrite \
   seed.loom.farm/upgrade-ref=<branch> seed.loom.farm/upgrade-now=true
 kubectl delete lease node-upgrade -n seed-system
 ```
@@ -213,7 +121,7 @@ at node annotations at all, so annotating alone does nothing, and
 the hold within one renewal (≤ 60 s); the agent's next tick (≤ 30 s)
 reads the annotations and re-acquires the Lease (≤ 60 s retry). Nothing else
 can take the Lease in that gap unless another node has `upgrade-now` set
-or its nightly window falls in it (04:00-05:40 local), so check both
+or its nightly window falls in it (Cluster facts: nightly window), so check both
 first. Only count events newer than the annotate. A snapshot is not needed
 again if the etcd/k3s versions didn't move since the first one.
 
@@ -225,10 +133,10 @@ On top of the agent's health gate, check what the change could break:
 - **Kata smoke test** (anything touching k3s, containerd, Kata, CLH,
   virtiofsd, the guest kernel or the host kernel): start throwaway Kata pods
   pinned to the canary and require each to stay Running for 100 s (the
-  26.11 guest-kernel bug killed VMs at ~40 s). Use the hello instance's
-  image:
+  26.11 guest-kernel bug killed VMs at ~40 s). Use a demo instance's image
+  (Cluster facts: demo instances):
   ```bash
-  img=$(kubectl get deploy -n s-heytkndeme4t -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')
+  img=$(kubectl get deploy -n <demo namespace> -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')
   kubectl create ns canary-smoke
   for i in 1 2 3; do
     kubectl -n canary-smoke delete pod smoke --ignore-not-found --wait=true
@@ -237,7 +145,7 @@ On top of the agent's health gate, check what the change could break:
   kind: Pod
   metadata: {name: smoke, namespace: canary-smoke}
   spec:
-    nodeName: seed-atl1-3
+    nodeName: <canary>
     runtimeClassName: kata
     restartPolicy: Never
     automountServiceAccountToken: false
@@ -256,15 +164,12 @@ On top of the agent's health gate, check what the change could break:
   run the same pod on a not-yet-upgraded node as a control before blaming
   the change.
 - **TPM instances** (anything in the Kata shim, swtpm, CephFS, guest
-  kernel): get a TPM instance to boot on the canary. The demo instances are
-  safe to restart: `hello` (`s-heytkndeme4t`) and `shoot-demo`
-  (`s-gi2wizddgm3w`), both TPM verify mode. Delete their pods
-  (`kubectl delete pods -n <ns> -l seed.loom.farm/managed-by=seed`); if they
-  don't land on the canary, cordon the other two nodes, delete again, and
-  uncordon them once the pods are scheduled (cordon doesn't touch running
-  pods). The demo pods usually already run on atl1-3 and a switch keeps
-  them running on the *old* VMs, so cordon the other two before deleting
-  to make sure the new pods boot on the canary. Pass = Running, 0
+  kernel): get a TPM instance to boot on the canary. The demo instances
+  (Cluster facts) are safe to restart. Cordon every node but the canary,
+  delete their pods (`kubectl delete pods -n <ns> -l
+  seed.loom.farm/managed-by=seed`), and uncordon once the new pods are
+  scheduled (cordon doesn't touch running pods). Cordon first even if they
+  already run on the canary: a switch keeps them on the *old* VMs. Pass = Running, 0
   restarts, and in `kubectl logs` the guest reached
   `multi-user` with no failed units; `seed-tpm-init` skipped (identity
   exists) is the expected line. The logs are journal JSON, one object per
@@ -308,30 +213,32 @@ root flake's sops-nix pin, a 26.11 leftover.)
 
 ### merged → rolling → done
 
-One node at a time, controller node (atl1-1) last: it builds the controller
-and host-agent images, and its switch rolls the cluster-wide DaemonSets.
+One node at a time in the rolling order (`README.md`): the other
+non-controller servers, then the controller node last (it builds the
+controller and host-agent images, and its switch rolls the cluster-wide
+DaemonSets).
 ```bash
-kubectl annotate node seed-atl1-2 --overwrite seed.loom.farm/upgrade-now=true
+kubectl annotate node <node> --overwrite seed.loom.farm/upgrade-now=true
 ```
-Wait for its `UpgradeComplete` (sorted events, above, newer than your
+Wait for its `UpgradeComplete` (sorted events, `README.md`, newer than your
 annotate) and a free Lease, check pods are all Running again, then the
-next node. Run kubectl for atl1-1's upgrade from atl1-2. A switch takes
-~2-6 min when the cache is warm (k3s 1.37: atl1-2 2.5 min, atl1-1 5.5
-min); a reboot ~15 min; atl1-1 with new images up to ~1 h.
+next node. Run kubectl for a node's upgrade from another node. A switch
+takes ~2-6 min when the cache is warm (the controller node longest); a
+reboot ~15 min; the controller node with new images up to ~1 h.
 
 Then verify `done` (detection above). The canary's state file names the
 branch commit, not master. If master only added docs on top of what the
 canary ran, its toplevel is the same path; check without building:
 ```bash
 nix eval --option eval-cache false --raw \
-  "github:loomtex/seed/<master commit>?dir=infra#nixosConfigurations.seed-atl1-3.config.system.build.toplevel.outPath"
+  "github:loomtex/seed/<master commit>?dir=infra#nixosConfigurations.<canary>.config.system.build.toplevel.outPath"
 ```
-(= `readlink -f /run/current-system` on atl1-3). Otherwise upgrade the
+(= `readlink -f /run/current-system` on the canary). Otherwise upgrade the
 canary again from master like the other nodes. For k3s minors, the etcd
 cluster version moves when the last node comes up (`journalctl -u k3s |
 grep "cluster version is updated"`); from then on rollback is
-snapshot-only. Write the run log: finish the row in `.state/atl1.md` and
-commit it to master (signed, co-author line).
+snapshot-only. Write the run log: finish the row in the state file's
+change log and commit it to master (signed, co-author line).
 
 ## Change types
 
@@ -357,7 +264,7 @@ k3s version is whatever `k3s_1_N` is in *seed's* nixpkgs).
   = pending, no contexts). Check that the fork's locked nixpkgs rev equals
   seed's (`flake.lock`, node `nixpkgs`); if not, add
   `--override-input nixpkgs github:nixos/nixpkgs/<seed's rev>`. Run on
-  atl1-2 (KVM; detached script, see above), ~10 min with a warm cache:
+  the build node (KVM; detached script, `README.md`), ~10 min with a warm cache:
   ```bash
   R=github:joshperry/nix-snapshotter/<rev>
   nix build -L --option builders "" --no-link "$R#checks.x86_64-linux.k3s-pause-image"
@@ -416,11 +323,12 @@ from the host's Kata config, not from the instance's NixOS). Kata smoke test
 and TPM instances are mandatory. New VMs pick it up; running ones keep the
 old until they restart.
 
-**Host agent / controller source (`src/`).** Ships when atl1-1 switches
-(it builds the images; the DaemonSets roll cluster-wide from its config). The
-host-agent DaemonSet rolls with RollingUpdate; the upgrade agent resumes an
-in-flight upgrade across its own restart, but don't roll a host-agent change
-while another node's upgrade is mid-reboot.
+**Host agent / controller / pool-manager source (`src/`, `controller.nix`).**
+A platform change: `platform-change.md`. When it rides along with a node
+change it ships when the controller node switches (last). The host-agent
+DaemonSet rolls with RollingUpdate; the upgrade agent resumes an in-flight
+upgrade across its own restart, but don't roll a host-agent change while
+another node's upgrade is mid-reboot.
 
 **Ceph client keys.** Kernel clients re-authenticate with the key they
 mounted with: never rotate a key in place. Create a new client entity, cut
@@ -442,6 +350,6 @@ while.
 
 ## Run log
 
-Append one row per upgrade to the "Upgrades" table in `.state/atl1.md`
-(date, change, master commit, canary result, snapshot, notes) in the same
-branch, before merging, and a follow-up line once `done`.
+Append one row per change to the "Change log" table in the cluster's state
+file (date, change, master commit, canary result, snapshot, notes) in the
+same branch, before merging, and finish it once `done`.

@@ -4,10 +4,12 @@ How to change the versions of `age`, `age-plugin-tpm` or `sops` that guests
 and nodes run without locking anything out of its secrets: a nixpkgs bump that
 moves them, a CVE fix, or a patch carried ahead of an upstream release.
 
-This is a narrative for an agent to follow and improve as it goes (same rule
-as `upgrades.md`, "Living document"). It sits on top of `upgrades.md`: the
-node side of a crypto change is a normal upgrade (ground rules, approval
-gates, canary, run log), and the guest side is a normal instance deploy.
+This is a narrative for an agent to follow and improve as it goes (read
+`README.md` first). It sits on top of the change narratives: the
+node/controller side of a crypto change is a normal node or platform change
+(`node-change.md` / `platform-change.md`: ground rules, approval gates,
+canary, run log), and the guest side is a normal instance deploy
+(`platform-change.md`, "Instance-only changes").
 What this file adds is the **order**, and how to prove each step is safe
 before it ships.
 
@@ -44,7 +46,7 @@ over hours, tenant flakes whenever their owner bumps their seed lock).
 | Role | Component | Ships with |
 |---|---|---|
 | decryptor | every guest: `sops.age.plugins`, `seed-cert-enroll`, `seed-tpm-init` (`instance-base.nix`) | root flake instances: master push. Tenant flakes: their own `flake.lock` (`seed` input) |
-| encryptor | controller EST: `pkgs.age` + `pkgs.age-plugin-tpm` on the controller's PATH (`controller.nix`) | the controller node's switch (`upgrades.md`, controller source) |
+| encryptor | controller EST: `pkgs.age` + `pkgs.age-plugin-tpm` on the controller's PATH (`controller.nix`) | the controller node's switch (`platform-change.md`, controller source) |
 | encryptor | operator `sops` edits | whatever plugin/sops the editor runs |
 | self-contained | `tpm-backfill` (node) | every node's switch |
 
@@ -140,7 +142,7 @@ decryptor, encryptors stay put.
   `instance-base.nix` and a new overlay attribute nothing on the node
   references. If it does more, it is not a guests-only commit.
 - Master push: the webhook rebuilds and rolls every root instance (each pod
-  restarts once). Verify (`upgrades.md` webhook reconcile check), then per
+  restarts once). Verify (`platform-change.md`, "Instance-only changes"), then per
   TPM instance: Running, `seed-tpm-init` skipped (identity reused), secrets
   present (instances with secrets reached multi-user; their service works),
   `seed-cert-enroll` succeeded (`kubectl logs` has the journal).
@@ -159,9 +161,12 @@ and the controller's EST pick up the new versions, and `instance-base.nix`
 goes back to `pkgs.age-plugin-tpm` (the same package, so guests don't
 change). Drop any nixpkgs pin input that only existed for the hold.
 
-- This is a node change: run it through `upgrades.md` (canary on a node that
-  is not the controller node, then roll). EST only changes when the
-  controller node switches.
+- Build every node's toplevel and decide the path (`node-change.md`,
+  "planned → prepared"). If only the controller node changes (2026-12:
+  `age` and the plugin were only on the controller's EST `PATH`), it's a
+  platform change: canary the controller node (`platform-change.md`).
+  Otherwise a node change, controller node last. Either way EST only
+  changes when the controller node switches.
 - After the controller node switches: restart one TPM instance (delete its
   pod) and check `seed-cert-enroll` succeeds. Before the push, run
   `tpm-backfill`'s VM test (`nix build -L --option builders ""

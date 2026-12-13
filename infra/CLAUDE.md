@@ -12,30 +12,29 @@ seed clusters from zero.
 There is no runbook, no Pulumi, no linear provisioning script. **You are the
 orchestrator.** The key files are:
 
-- `cluster.nix` — What should exist (hardware inventory, desired topology)
-- `states.md` — How to get there (state model, transitions, detection rules)
-- `.state/atl1.md` — Where we are now (runtime state, tracked over time by git)
-- `upgrades.md` — How to roll a change onto running nodes (canary, gates, change types); same living-document rule
-- `crypto-toolchain.md` — Changing age / age-plugin-tpm / sops versions: decryptors (guests) before encryptors (controller EST, sops), compat matrix on a scratch TPM
+- `cluster.nix` — What should exist (hardware inventory, desired topology, roles)
+- `narratives/` — How to get there and how to change it, written by role, not host:
+  - `README.md` — start here: which narrative for which task, ground rules, roles, access
+  - `provision.md` — build a cluster / add or recover a node (state model, transitions, detection)
+  - `node-change.md` — roll a change onto the nodes (branch → canary → master → rolling)
+  - `platform-change.md` — ship controller / host-agent / pool-manager changes (controller-node canary); instance-only changes
+  - `crypto-toolchain.md` — age / age-plugin-tpm / sops versions: decryptors (guests) before encryptors
+- `.state/<cluster>.md` — Where we are now: **Cluster facts** (role map, demo instances, endpoints…), resource states, change log (tracked in git)
 
-Read `cluster.nix` to know the desired end state. Read `states.md` to
-understand the lifecycle transitions. Probe the actual infrastructure
-(Vultr API, SSH) to determine current state. Then execute transitions
-to close the gap.
+Read `cluster.nix` to know the desired end state, `narratives/README.md`
+and the narrative for your task, and the cluster's state file. Probe the
+actual infrastructure (Vultr API, SSH, kubectl) to determine current state.
+Then execute transitions to close the gap.
 
-## Reflective Provisioning
+## Reflective Operation
 
-**states.md is a living document.** While provisioning, actively improve it:
-
-- If a state transition needs an intermediate step you didn't expect → split it
-- If detection logic doesn't work in practice → fix the detection rule
-- If prerequisites are incomplete → add the missing guards
-- If steps are misleadingly worded → reword them
-
-After each provisioning run, propose changes to states.md. The goal is to
-make each subsequent run smoother. Think of it like ansible playbooks made
-entirely of comments — the intent is clear, the execution is intelligent,
-and the documentation improves with every use.
+**The narratives are living documents.** While working, actively improve
+them: split a transition that needs an intermediate step, fix detection that
+doesn't work in practice, add missing guards, reword misleading steps, in
+the same branch as the work. Keep them cluster-agnostic: cluster-specific
+facts go in the state file. Think of it like ansible playbooks made entirely
+of comments — the intent is clear, the execution is intelligent, and the
+documentation improves with every use.
 
 ## File Structure
 
@@ -43,14 +42,12 @@ and the documentation improves with every use.
 infra/
 ├── flake.nix              # NixOS machine exports + devshell + helper apps
 ├── cluster.nix            # Hardware inventory + desired topology
-├── states.md              # State model + transition definitions
-├── upgrades.md            # Upgrade narrative (branch → canary → master → nodes)
-├── crypto-toolchain.md    # age/plugin/sops changes: decryptors before encryptors
+├── narratives/            # How to provision and change a cluster (by role; start at README.md)
 ├── CLAUDE.md              # This file — agent context
 ├── .sops.yaml             # Secret encryption rules
 ├── .gitignore
 ├── .state/                # Tracked in git — infrastructure state
-│   └── atl1.md            # ATL1 cluster state (IPs, Vultr IDs, status)
+│   └── atl1.md            # ATL1: cluster facts, resource states, change log
 ├── machines/
 │   ├── atl/               # ATL cluster nodes
 │   │   ├── seed-atl1-1/   # k3s server, clusterInit, controller
@@ -72,10 +69,12 @@ infra/
 ├── data/
 │   └── vpc.nix            # VPC IP allocations
 ├── secrets/               # sops-encrypted YAML files
-├── helpers/               # Shell scripts (exposed as flake apps)
+├── helpers/               # Shell scripts (some exposed as flake apps)
 │   ├── vultr.sh           # Vultr REST API wrapper
 │   ├── sops-enroll.sh     # SSH→age key enrollment
-│   └── clevis-bind.sh     # Clevis JWE creation
+│   ├── clevis-bind.sh     # Clevis JWE creation
+│   ├── age-compat-matrix.sh, sops-tpm-check.sh  # crypto toolchain verification (scratch TPM)
+│   └── pool/              # pool-manager test harnesses (hand-run manager, load, aged snapshots)
 ├── installer/             # iPXE netboot image
 │   └── installer.nix
 └── legacy/                # Old Pulumi/provision.sh (reference only)
@@ -240,9 +239,9 @@ is also in `cluster.nix` and passed to the profile via `specialArgs`.
 
 ### Node Upgrades and Ceph
 
-The end-to-end process for an upgrade (preparing a branch, the canary,
-the approval gate, rolling the nodes) is `upgrades.md`. This section is
-the Ceph side only.
+The end-to-end process for a node change (preparing a branch, the canary,
+the approval gate, rolling the nodes) is `narratives/node-change.md`. This
+section is the Ceph side only.
 
 Node upgrades are run by the upgrade agent in the host-agent DaemonSet
 (see the root CLAUDE.md, "Node upgrades"), one node at a time under the
