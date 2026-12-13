@@ -62,6 +62,7 @@ if [ -n "$r_file" ] && [ "$r_file" != "$r_tag" ]; then
   enc "E2 age1.3.2+plugin1.0.1 -r file"  "$AGE_OLD" "$PL_OLD" "$r_file"
   enc "E4 age1.4.0+patched -r file"      "$AGE_NEW" "$PL_NEW" "$r_file"
   enc "E5 age1.3.2+patched -r file"      "$AGE_OLD" "$PL_NEW" "$r_file"
+  enc "E6 age1.4.0+plugin1.0.1 -r file"  "$AGE_NEW" "$PL_OLD" "$r_file"
 fi
 
 dec() { # label age plugin

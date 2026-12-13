@@ -48,10 +48,25 @@ over hours, tenant flakes whenever their owner bumps their seed lock).
 | encryptor | operator `sops` edits | whatever plugin/sops the editor runs |
 | self-contained | `tpm-backfill` (node) | every node's switch |
 
-**The plugin is an encryptor too.** For `age1tpm1` recipients, `age` hands the
-wrap to the plugin, so a newer plugin changes the stanza even with an older
-`age` (2026-12: plugin 1.0.1 + PR #52 with age 1.3.2 still writes
-`p256tagv2`). Moving only the plugin on the nodes is an encryptor change.
+**Who picks the stanza.** It depends on the recipient form:
+
+- `age1tpm1…` (the plugin's legacy form; the identity file's `# Recipient:`
+  line, used by EST and `.sops.yaml`): `age` (or sops' age library) hands
+  the wrap to the **plugin binary**, so the plugin's build decides, whatever
+  `age`/sops version runs it. 2026-12: plugin 1.0.1 writes `p256tag` even
+  under age 1.4.0; plugin 1.0.1 + PR #52 (built on age 1.4) writes
+  `p256tagv2` even under age 1.3.2. Moving only the plugin on the nodes is
+  an encryptor change.
+- `age1tag1…` (`age-plugin-tpm -y`, the current form; plugin 1.0.1 warns
+  that `age1tpm1` recipients are "from a previous version"): `age` wraps it
+  natively, so the **age library** decides: age ≤ 1.3 → `p256tag`, age 1.4 →
+  `p256tagv2`. `tpm-backfill` encrypts to this form. sops 3.13.3 (nixpkgs
+  26.11) links age 1.3.1; sops `main` has moved to age 1.4.0, so the next
+  sops release writes `p256tagv2` for these.
+
+Moving `.sops.yaml` or EST from `age1tpm1` to `age1tag1` recipients is
+itself an encryptor change: do it only after every guest reads the new
+stanza.
 
 ### Finding every decryptor
 
@@ -163,9 +178,13 @@ anything that surprised you.
 
 ## Carrying an unmerged upstream patch
 
-2026-12: age 1.4.0 wraps `age1tag1` recipients (and, through the plugin,
-`age1tpm1`) as `p256tagv2`; age-plugin-tpm 1.0.1 only reads `p256tag`
-(Foxboron/age-plugin-tpm#51). The fix, PR #52, was unmerged with the
+2026-12: age 1.4.0 wraps `age1tag1` recipients as `p256tagv2`, and so
+does any plugin built on age 1.4 for `age1tpm1`; age-plugin-tpm 1.0.1 only
+reads `p256tag` (Foxboron/age-plugin-tpm#51). What forced the hold on
+26.11 was `tpm-backfill`'s `age1tag1` round trip (age 1.4 encrypts, 1.0.1
+can't decrypt) and nixpkgs marking 1.0.1 broken; what keeps the patch
+needed is moving off the legacy `age1tpm1` recipients, and any future
+plugin release built on age 1.4. The fix, PR #52, was unmerged with the
 maintainer unlikely to take it as is, so seed carries it as
 `patches/age-plugin-tpm-p256tagv2.patch` (`gh pr diff 52 -R
 Foxboron/age-plugin-tpm`, base = the v1.0.1 tag) on the nixpkgs package.
