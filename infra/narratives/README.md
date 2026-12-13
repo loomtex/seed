@@ -71,7 +71,8 @@ file's Cluster facts records the result.
   agent's schedule order (control-plane nodes sorted by name). If none
   qualifies, stop and ask.
 - **build node**: a server that is neither the canary nor the controller
-  node if there is one, else any server other than the canary. Builds and
+  node (the first by name if several), else any server other than the
+  canary. Builds and
   KVM tests (fork VM tests, `checks.*` VM tests) run there; it pushes to
   the S3 cache, which warms the other nodes.
 - **rolling order** (node changes): the canary (during the canary step),

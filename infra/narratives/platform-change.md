@@ -62,7 +62,11 @@ canary").
   controller, host-agent and pool-manager pods you changed are new (age
   since the switch) and Running; their images
   (`kubectl get ds/deploy -n seed-system -o jsonpath='{..image}'`) are the
-  branch's. An unchanged controller bundle doesn't restart the controller.
+  branch's (`kubectl get ds,deploy -n seed-system -o
+  jsonpath='{range .items[*]}{.metadata.name} {..image}{"\n"}{end}'`). An
+  unchanged controller bundle doesn't restart the controller. Don't roll a
+  host-agent change while another node's upgrade is mid-reboot (the upgrade
+  agent lives in the host agent).
 - **Reconciles through the new code.** A controller restart reconciles
   every flake at startup. If the switch didn't restart it, do:
   `kubectl rollout restart deploy/seed-controller -n seed-system`. Want,
@@ -78,6 +82,16 @@ canary").
   - domains / registrar: `kubectl get seeddomains -A` phases unchanged
   - EST / TPM: restart a demo instance (Cluster facts) and check
     `seed-cert-enroll` finished (`node-change.md` has the log filter)
+  - host-agent network policy: `src/test/netpol-rules.test.ts` covers the
+    rules; live, probe from a **runc** pod in a throwaway `s-*` namespace
+    labelled `seed.loom.farm/managed-by=seed` (the netpol watcher ignores
+    unlabelled ones, which then look unprotected):
+    `kubectl exec probe -- nc -z -w 3 <ip> <port>` must fail for a node's
+    VPC and public IPs (MON 3300/6789, OSD 6800-7300, kubelet 10250), the
+    metadata service 169.254.169.254:80, and another tenant's pod; and
+    succeed for the internet and the cluster DNS. Don't probe from a Kata
+    pod's netns (tc redirects replies into the VM; everything looks
+    blocked). Delete the namespace after.
 - **Behaviour that needs a trigger you can't cause** (a registrar call due
   hours later, a 429 burst): say so in the report and what log line will
   show it working.
@@ -86,8 +100,9 @@ canary").
 
 As in `node-change.md`: with the operator's OK, fast-forward master, push
 `origin`, delete the branch, delete the Lease. Squash fix-up commits first
-if the branch has them (the tree must stay what the canary ran; check the
-controller node's master toplevel equals its running system).
+if the branch has them: then the canary's state file names a commit master
+doesn't have, so check by toplevel (`merged → done` below) that the
+squashed tree builds the system the controller node runs before pushing.
 
 ### merged → done
 

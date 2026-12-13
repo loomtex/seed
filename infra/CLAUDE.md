@@ -41,22 +41,14 @@ documentation improves with every use.
 ```
 infra/
 ├── flake.nix              # NixOS machine exports + devshell + helper apps
-├── cluster.nix            # Hardware inventory + desired topology
+├── cluster.nix            # Hardware inventory + desired topology (flake.nix generates every nixosConfiguration from it)
 ├── narratives/            # How to provision and change a cluster (by role; start at README.md)
 ├── CLAUDE.md              # This file — agent context
 ├── .sops.yaml             # Secret encryption rules
 ├── .gitignore
 ├── .state/                # Tracked in git — infrastructure state
 │   └── atl1.md            # ATL1: cluster facts, resource states, change log
-├── machines/
-│   ├── atl/               # ATL cluster nodes
-│   │   ├── seed-atl1-1/   # k3s server, clusterInit, controller
-│   │   ├── seed-atl1-2/   # k3s server
-│   │   └── seed-atl1-3/   # k3s server
-│   └── infra/             # Infrastructure machines
-│       ├── stake/         # Ephemeral provisioner VM
-│       ├── puncher-atl1-1/# Tang NBDE + DNS
-│       └── seed-tang-1/   # Tang server (DFW, legacy)
+├── archetypes/            # Machine archetypes (node, puncher, stake) that flake.nix instantiates per cluster.nix entry
 ├── profiles/
 │   ├── server.nix         # Base server (nix flakes, common packages)
 │   ├── seed-ceph.nix      # Ceph MON + MGR + OSD (dmcrypt) per node; ceph CLI on PATH (upgrade agent)

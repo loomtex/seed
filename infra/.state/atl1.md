@@ -24,6 +24,11 @@ name instead of hard-coding them.
 | DNS zones | `loom.farm`, `seed-demo.online` (~20 SeedDNSRecords) |
 | Public endpoints to check | `https://loom.farm`, `https://social.loom.farm`, `https://silo.loom.farm`, `https://seed-demo.online`, `https://id.loom.farm/debug/healthz` (IPv6 only while the reserved IPv4 is unattached) |
 | Pool manager | DaemonSet, hostNetwork, port 9877, host state dir `/var/lib/seed-pool` |
+| Platform DNS zone | `loom.farm` (glue in `instances/dns.nix`) |
+| Reserved IPv4 attached | no (services IPv6-only) |
+| Binary cache | `s3://seed-nix-cache?endpoint=atl2.vultrobjects.com&region=us-east-1&profile=default`, key `seed-cache-1:HmHh2GMeZTBXufX8RRs30bBNVB75+QfkgFllazC365E=` |
+| Node hardware | vbm-6c-32gb: OS disk ata-5, Ceph OSD disk ata-4 (`/dev/disk/by-path/pci-0000:00:17.0-ata-4`) |
+| Netboot | stake nginx :8080, phone-home :8081; iPXE script `ba746a49-9b1b-403f-be65-98295a47b661` |
 
 ## VPC
 

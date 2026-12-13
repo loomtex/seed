@@ -45,9 +45,10 @@ absent → allocated
     2. Reserve IPv6 /64: nix run .#vultr -- reserve-ipv6 <region>
     3. Record IPs in state file
     4. Update source files with allocated IPs:
-       - instances/dns.nix: NS/A/AAAA glue records
+       - the platform DNS instance's glue (Cluster facts: platform DNS zone)
        - flake.nix: seed.ipv6.block
-       - the controller node's configuration.nix: controller.ipv4Address, controller.ipv6Block
+       - cluster.nix: reservedIpv4 / reservedIpv6 (infra/flake.nix passes
+         them to the controller as controller.ipv4Address / ipv6Block)
     5. Commit and push (IPs must be in configs BEFORE node builds)
   notes: Reserve IPs BEFORE building any node closures — the controller
          config references these IPs, and DNS zone records include them.
@@ -55,10 +56,12 @@ absent → allocated
 
 allocated → attached
   needs: At least one node running
-  action: Attach IPv4 to a BM via Vultr API (any node — MetalLB L2 manages announcement)
-  notes: IPv6 /64 doesn't need explicit attachment — MetalLB announces via NDP.
-         The attached instance is just the "anchor" — MetalLB can ARP-respond
-         from any node with a speaker pod.
+  action: Attach IPv4 to a BM via Vultr API (any node)
+  notes: MetalLB announces the reserved ranges: BGP to Vultr when cluster.nix
+         has a `bgp` block, else L2/NDP (src/controller/metallb.ts has the
+         current logic). The attached instance is just the anchor.
+         Whether it's attached is a cluster fact; while it isn't, services
+         are IPv6-only.
 ```
 
 ### Stake
@@ -234,8 +237,8 @@ keys-enrolled → nixos-installed
     Phase 2: Configure S3 binary cache + swap overlay to disk
       SSH to root@<ip>, then:
       a. Swap nix store overlay from tmpfs to disk:
-         Use the Ceph OSD disk (cluster.nix ceph.osdDevice; ata-4 on the
-         vbm-6c-32gb plan) for the overlay, NOT the OS disk (ata-5 there).
+         Use the Ceph OSD disk (cluster.nix ceph.osdDevice) for the overlay,
+         NOT the OS disk.
          Disko formats the OS disk; the OSD disk keeps the nix store alive through disko.
          Device names (sda/sdb) are non-deterministic; use by-path to identify:
            ls -la /dev/disk/by-path/ | grep ata   # find ata-4 → /dev/sdX
@@ -274,9 +277,10 @@ keys-enrolled → nixos-installed
          aws_secret_access_key = <from seed-system-<cluster>.yaml>
       c. Write /root/.config/nix/nix.conf:
          experimental-features = nix-command flakes
-         extra-substituters = s3://seed-nix-cache?endpoint=atl2.vultrobjects.com&region=us-east-1&profile=default
-         extra-trusted-substituters = s3://seed-nix-cache?endpoint=atl2.vultrobjects.com&region=us-east-1&profile=default
-         extra-trusted-public-keys = seed-cache-1:HmHh2GMeZTBXufX8RRs30bBNVB75+QfkgFllazC365E=
+         extra-substituters = <binary cache URL>
+         extra-trusted-substituters = <binary cache URL>
+         extra-trusted-public-keys = <binary cache public key>
+         (both in Cluster facts: binary cache)
       d. Inject AWS env vars and restart nix-daemon:
          systemctl set-environment \
            AWS_SHARED_CREDENTIALS_FILE=/root/.aws/credentials \
@@ -299,9 +303,10 @@ keys-enrolled → nixos-installed
          - /persist/secrets/initrd/ssh_host_ed25519_key{,.pub}
          - /persist/etc/ssh/ssh_host_ed25519_key{,.pub}
          - /persist/etc/ssh/ssh_host_rsa_key{,.pub}
-         - /persist/seed/server-addr (for non-init nodes)
+         - /persist/seed/server-addr (for non-init nodes): the k3s server URL
+           of the clusterInit node over the VPC, https://<its vpcIp>:6443
       c. Build on the BM (pulls from S3 cache):
-         ssh root@<ip> 'nix build --refresh --print-out-paths \
+         ssh root@<ip> 'nix build --refresh --option eval-cache false --print-out-paths \
            "github:loomtex/seed?dir=infra#nixosConfigurations.<hostname>.config.system.build.toplevel"'
       d. Run disko:
          nixos-anywhere --phases disko --build-on remote \
@@ -362,12 +367,12 @@ k3s-joined → healthy
   action: Verify via kubectl + network probes:
     - seed-controller pod running (one replica, any seed node)
     - seed-host-agent pod running (DaemonSet, all nodes)
-    - seed-pool-manager pod running (on controller nodes)
+    - seed-pool-manager pod running (DaemonSet, all nodes)
     - MetalLB speaker running (DaemonSet, all nodes)
     - IPAddressPool exists with both IPv4 and IPv6 ranges
     - LoadBalancer services have external IPs (not <pending>)
-    - dig @<reserved-ipv4> loom.farm SOA returns valid response
-    - dig @<reserved-ipv6>::1 loom.farm SOA returns valid response
+    - dig @<reserved-ipv6>::1 <platform DNS zone> SOA returns valid response
+    - if the reserved IPv4 is attached: dig @<reserved-ipv4> <platform DNS zone> SOA
   notes: May take a few minutes for all pods to schedule and pull images.
          LoadBalancer services won't get IPs until MetalLB is configured
          AND the reserved IPv4 is attached to a node in the cluster.
@@ -408,6 +413,39 @@ absent → generated
          The fsid identifies the cluster — all nodes must share the same one.
          OSD disk devices are specified per-node in cluster.nix (ceph.osdDevice).
 ```
+
+## Adding a node to a running cluster
+
+The Node states above were written for building a cluster. Adding a server
+to a running one is not the same: `cluster.nix` feeds every node's config
+(Ceph `monHost` / `monInitialMembers` / `monAddrs` in `infra/flake.nix`,
+the build pool, the CSI config, the upgrade schedule), so a new entry
+changes every existing node's toplevel too. Not done on a live cluster yet;
+treat this section as the plan to verify, and stop and ask where it says so.
+
+1. **Inventory, on a branch** (not master: the node can be built from the
+   pushed commit, `github:loomtex/seed/<commit>?dir=infra#<hostname>`,
+   everywhere `provision.md` says `github:loomtex/seed?dir=infra#...`):
+   the node's entry in `cluster.nix` (vpcIp, vpcIpv6, publicIp/IPv6 once
+   known, `ceph.osdId` / `osdDevice`, `sshHostKey` once enrolled) and
+   `data/vpc.nix`. The upgrade schedule allows at most 4 servers
+   (`seed-upgrade.nix` asserts it).
+2. **Secrets:** `keys-enrolled` as above, plus every rule in `.sops.yaml`
+   that lists node recipients (the seed-system and seed-nodes files), then
+   `sops updatekeys` on those files from `infra/`. The k3s token is the
+   existing nodes' (`sops -d secrets/<an existing node>.yaml`).
+3. **Ceph MON: stop and ask.** `profiles/seed-ceph.nix` bootstraps a MON
+   with `monmaptool --create` over all of `monAddrs`, which makes a fresh
+   monmap; it does not join an existing quorum (that's `ceph mon add` on the
+   running cluster first). No procedure is written or tested yet, and four
+   MONs is an even count. Decide with the operator: join as a MON (and how),
+   or run the new node as OSD-only.
+4. **Order:** provision the new node to `k3s-joined` from the branch, then
+   roll the existing nodes onto the branch as a node change
+   (`node-change.md`; their toplevels change), then merge.
+5. **Afterwards:** recompute the roles (`README.md`) and update Cluster
+   facts (role map, rolling order); the canary rule may now pick the new
+   node.
 
 ## Dependency Order
 

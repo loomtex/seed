@@ -71,7 +71,7 @@ column), not from memory: an upgrade can span sessions.
 All must hold (from any node):
 - every node `Ready`; `kubectl get --raw /readyz` = `ok`
 - no pod outside Running/Completed: `kubectl get pods -A --no-headers | grep -vE 'Running|Completed'`
-- `sudo ceph health` = `HEALTH_OK`
+- `sudo /run/current-system/sw/bin/ceph health` = `HEALTH_OK`
 - Lease free (`spec.holderIdentity` empty or Lease absent)
 - nothing in use that the change removes (see "Change types"; for
   Kubernetes: `kubectl get --raw /metrics | grep ^apiserver_requested_deprecated_apis`
@@ -102,8 +102,8 @@ kernel changed), passes its health gate, uncordons, emits
 A failure releases the Lease like any failed upgrade (`UpgradeFailed`): read
 `journalctl -u seed-upgrade` on the node.
 
-Requires the canary node's own system to already have upgrade-ref support
-in `seed-upgrade.sh` (rolled out 2026-12; true for all nodes since then).
+Requires the canary node's own system to have upgrade-ref support in
+`seed-upgrade.sh` (every node built from master since 2026-12 does).
 
 **Re-running the canary** (a fix pushed to the branch after a canary,
 while the canary still holds the Lease): go back to `prepared` (build every
@@ -163,8 +163,8 @@ On top of the agent's health gate, check what the change could break:
   goes to `Error` within ~5 s on *any* node, old or new. If smoke fails,
   run the same pod on a not-yet-upgraded node as a control before blaming
   the change.
-- **TPM instances** (anything in the Kata shim, swtpm, CephFS, guest
-  kernel): get a TPM instance to boot on the canary. The demo instances
+- **TPM instances** (anything in the Kata shim, swtpm, CephFS, the guest
+  kernel, or what runs the shim: k3s, containerd): get a TPM instance to boot on the canary. The demo instances
   (Cluster facts) are safe to restart. Cordon every node but the canary,
   delete their pods (`kubectl delete pods -n <ns> -l
   seed.loom.farm/managed-by=seed`), and uncordon once the new pods are
@@ -207,9 +207,8 @@ reconciles the production instance flake from master. Look at the result
 (`kubectl logs -n seed-system deploy/seed-controller --since=10m | grep
 'seed/archive/master'`, want `reconciliation complete`). A k3s-only change
 leaves the instance images alone; a failure there is about the instance
-flake, not the nodes, and doesn't block the rollout, but report it. (2026-12-12:
-it failed before and after the 1.37 merge on `buildGo125Module` from the
-root flake's sops-nix pin, a 26.11 leftover.)
+flake, not the nodes, and doesn't block the rollout, but report it (a
+nixpkgs bump that strands an input pin of the root flake shows up here).
 
 ### merged → rolling → done
 
@@ -247,6 +246,11 @@ from the nix-snapshotter fork (`github:joshperry/nix-snapshotter/k3s-1.N-support
 input in the root `flake.nix`, `inputs.nixpkgs.follows = "nixpkgs"`, so the
 k3s version is whatever `k3s_1_N` is in *seed's* nixpkgs).
 
+- **Before anything:** the fork branch exists (`git ls-remote
+  https://github.com/joshperry/nix-snapshotter k3s-1.M-support`) and seed's
+  nixpkgs has `k3s_1_M` (from the repo root: `nix eval --impure --expr
+  '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux.k3s_1_M.version'`).
+  If either is missing, stop: that's work in the fork or a nixpkgs bump.
 - **The change** is the input URL plus both lock files (the infra flake
   takes seed as `path:..` and pins its own copy of the transitive inputs):
   ```bash
@@ -255,8 +259,8 @@ k3s version is whatever `k3s_1_N` is in *seed's* nixpkgs).
   (cd infra && nix flake update seed)       # infra/flake.lock
   ```
   Plus whatever the fork branch's commits say changed for consumers
-  (`git log k3s-1.N-support..k3s-1.M-support` in `~/projects/nix-snapshotter`,
-  remote `github`). 1.36 needed module.nix changes (containerd config v3);
+  (`git fetch github && git log github/k3s-1.N-support..github/k3s-1.M-support`
+  in `~/projects/nix-snapshotter`). 1.36 needed module.nix changes (containerd config v3);
   1.37 needed none.
 - **Fork VM tests.** "Passes its VM tests" means you ran them: the fork's
   CI only runs on PRs to main with a label, so a support branch has no
