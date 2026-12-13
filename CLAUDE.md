@@ -293,36 +293,23 @@ All LoadBalancer services are annotated with `metallb.universe.tf/address-pool: 
 
 ### vTPM + sops-nix (instance secrets)
 
-Each instance gets a vTPM device (`/dev/tpm0`) backed by swtpm on the host, enabling standard TPM-based secrets decryption via sops-nix + age-plugin-tpm.
+Each TPM instance gets a vTPM device (`/dev/tpm0`, TPM 2.0 CRB) backed by an swtpm on the host, so instances decrypt their secrets with standard sops-nix + age-plugin-tpm. Since 2026-11-01 the **Kata shim owns swtpm** (one per sandbox, started before CLH, state on CephFS): the next two sections have the runtime and controller sides. `seed.controller.swtpmEnabled` (`SEED_SWTPM_ENABLED`) turns it on for all instances.
 
-**Architecture**: swtpm runs as a regular (non-Kata) pod per instance. Its socket is exposed via hostPath. CLH reads the socket path from the pod annotation `io.katacontainers.config.hypervisor.tpm_socket` and presents a TPM 2.0 CRB device to the guest.
-
-**Kata patch** (`patches/kata-tpm-socket.patch`): Adds annotation-based TPM socket support to Kata's Go runtime. Modifies 5 files:
-1. `hypervisor.go` — `TpmSocket` field on `HypervisorConfig`
-2. `config.go` — TOML parsing + CLH config mapping
-3. `clh.go` — Sets `vmconfig.Tpm` in `CreateVM()` when socket path is set
-4. `annotations.go` — `tpm_socket` annotation constant
-5. `utils.go` — Annotation-to-config mapping
-
-**Controller lifecycle** (when `SEED_SWTPM_IMAGE` is set):
-1. Creates `seed-<instance>-tpm` PVC (10Mi, persistent TPM state)
-2. Deploys `seed-<instance>-tpm` pod (swtpm socket on hostPath `/run/swtpm/<ns>-<instance>/`)
-3. Waits for swtpm pod Ready
-4. Creates `seed-<instance>-tpm-identity` PVC (10Mi, persistent age key)
-5. Applies instance pod with `tpm_socket` annotation pointing to swtpm socket
+**Kata patches**: `patches/kata-tpm-socket.patch` adds the CLH TPM plumbing to Kata's Go runtime (`TpmSocket` in `HypervisorConfig`, `vmconfig.Tpm` in `clh.go`, the `io.katacontainers.config.hypervisor.tpm_socket` annotation); `patches/kata-shim-swtpm.patch` builds on it so the shim starts swtpm itself and points CLH at its socket. The controller never sets `tpm_socket` (it strips a leftover one from old Deployments, `manifests.ts`); `packages.swtpmImage` is a leftover of the retired swtpm-pod design and nothing deploys it.
 
 **Instance-side** (`instance-base.nix`):
 - `age`, `age-plugin-tpm`, `tpm2-tools`, `sops` in system packages
-- `seed-tpm-init` oneshot service: generates `/seed/tpm/age-identity` on first boot via `age-plugin-tpm --generate`
+- `seed-tpm-init` oneshot service: generates `/seed/tpm/age-identity` on first boot via `age-plugin-tpm --generate` (skipped when the identity exists)
+- `seed-cert-enroll`: SPIFFE certificate via the controller's EST endpoint (decrypts an age challenge with the TPM identity)
 - sops-nix module imported via `mkInstance` — instances use standard `sops.secrets.*` options
 
-**swtpm OCI image**: Built with `nix-snapshotter.buildImage`, available at `packages.x86_64-linux.swtpmImage`. Runs on default runtime (not Kata).
-
 **Provisioning flow**:
-1. First deploy — no secrets. Instance boots, `seed-tpm-init` creates TPM identity. Public key in `/seed/tpm/age-identity`.
-2. Export public key (via kubectl port-forward or controller).
+1. First deploy — no secrets. Instance boots, `seed-tpm-init` creates TPM identity. Public key in `/seed/tpm/age-identity` (the guest's view of `<state-dir>/guest`).
+2. Export the public key (the `# Recipient:` line of `<state-dir>/guest/age-identity` on the CephFS mount, or via the controller).
 3. Encrypt secrets: `sops --age <recipient> secrets/dns.yaml`
 4. Redeploy — sops-nix decrypts via TPM → `/run/secrets/*`
+
+Changing `age` / `age-plugin-tpm` / `sops` versions: `infra/narratives/crypto-toolchain.md` (guests before encryptors).
 
 **Instance author experience** — standard sops-nix:
 ```nix
@@ -336,13 +323,11 @@ Each instance gets a vTPM device (`/dev/tpm0`) backed by swtpm on the host, enab
 }
 ```
 
-**NixOS option**: `seed.controller.swtpmImage` — set to the swtpm image store path to enable vTPM for all instances.
-
 ### Shim-owned swtpm: runtime side (Kata shim, swtpm backend)
 
 `patches/kata-shim-swtpm.patch` (kata fork branch `seed-shim-swtpm`, code in `virtcontainers/swtpm.go`) makes the Kata shim own one swtpm per sandbox, like virtiofsd. Pod annotations (passed through by containerd `pod_annotations = [..., "seed.loom.farm/tpm-*"]`):
 
-- `seed.loom.farm/tpm-mode`: `create` | `verify` (absent → legacy `tpm_socket` path)
+- `seed.loom.farm/tpm-mode`: `create` | `verify` (absent → no shim swtpm; the patch's legacy `tpm_socket` path is unused)
 - `seed.loom.farm/tpm-state-dir`: e.g. `/var/lib/seed-controller/tpm/<ns>-<instance>`
 - `seed.loom.farm/tpm-fingerprint`: lowercase hex SHA-256 (verify mode)
 
@@ -463,7 +448,7 @@ ArgoCD assumes YAML/Helm/Kustomize in → k8s manifests out. Seed's unit of depl
 - ~~IPv4 route block (public ingress via Vultr reserved IP)~~ ✓
 - ~~IPv6 route block (public ingress via reserved /64 block)~~ ✓
 - ~~MetalLB dual-stack LoadBalancer (replaces k3s ServiceLB)~~ ✓
-- ~~vTPM (swtpm + Kata TPM socket annotation + sops-nix + age-plugin-tpm)~~ ✓
+- ~~vTPM (shim-owned swtpm on CephFS + sops-nix + age-plugin-tpm)~~ ✓
 - Sandboxed nix evaluation for untrusted tenant flakes
 - Service connectivity between instances (DNS / env var injection)
 - Multi-server HA via embedded etcd (`--cluster-init`)
