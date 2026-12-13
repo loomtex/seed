@@ -2,7 +2,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, waitFor } from "../shared/kube.js";
+import { deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, waitFor, retryAfterMs, withApiRetry, TransientApiError } from "../shared/kube.js";
 import { ipnsCidFromSshPubkey } from "../shared/identity.js";
 
 describe("deriveNamespace", () => {
@@ -179,5 +179,55 @@ describe("waitFor", () => {
     const elapsed = Date.now() - start;
     assert.equal(result, false);
     assert.ok(elapsed < 500, `took too long: ${elapsed}ms`);
+  });
+});
+
+describe("retryAfterMs", () => {
+  // Shape of the apiserver's 429 as @kubernetes/client-node reports it.
+  const reinit = {
+    code: 429,
+    body: JSON.stringify({ kind: "Status", status: "Failure", message: "storage is (re)initializing",
+      reason: "TooManyRequests", details: { retryAfterSeconds: 1 }, code: 429 }),
+    headers: { "retry-after": "1" },
+  };
+
+  it("reads the Retry-After header", () => {
+    assert.equal(retryAfterMs({ ...reinit, headers: { "retry-after": "3" } }), 3000);
+  });
+
+  it("falls back to the Status body's retryAfterSeconds", () => {
+    assert.equal(retryAfterMs({ ...reinit, headers: {} }), 1000);
+  });
+
+  it("is undefined when the server said nothing", () => {
+    assert.equal(retryAfterMs({ code: 500, body: "oops" }), undefined);
+    assert.equal(retryAfterMs(new Error("x")), undefined);
+  });
+});
+
+describe("withApiRetry", () => {
+  it("retries a 429 and returns the eventual result", async () => {
+    let n = 0;
+    const out = await withApiRetry("test", async () => {
+      if (n++ === 0) throw { code: 429, headers: { "retry-after": "0" } };
+      return "ok";
+    });
+    assert.equal(out, "ok");
+    assert.equal(n, 2);
+  });
+
+  it("waits for a Retry-After longer than its backoff step, within the budget", async () => {
+    let n = 0;
+    await assert.rejects(withApiRetry("test", async () => {
+      n++;
+      throw { code: 429, headers: { "retry-after": "5" } };
+    }, 3_000), TransientApiError);
+    assert.equal(n, 1, "a 5 s Retry-After doesn't fit a 3 s budget, so no blind retry");
+  });
+
+  it("does not retry a non-retryable error", async () => {
+    let n = 0;
+    await assert.rejects(withApiRetry("test", async () => { n++; throw { code: 422 }; }), (e: { code?: number }) => e.code === 422);
+    assert.equal(n, 1);
   });
 });

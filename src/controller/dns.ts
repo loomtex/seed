@@ -17,7 +17,7 @@
 // by pdns-sync-zones — we never touch those.
 
 import * as k8s from "@kubernetes/client-node";
-import { log, stableStringify } from "../shared/kube.js";
+import { log, stableStringify, withApiRetry, replaceCustomStatus, isNotFound, TransientApiError } from "../shared/kube.js";
 import { readFile } from "node:fs/promises";
 import { recordNameViolation } from "./dns-names.js";
 import type { SeedDNSRecord, SeedDNSRecordState, SeedDNSRecordStatus, SeedDomain } from "../shared/types.js";
@@ -76,6 +76,41 @@ export function taggedKeys(rrsets: PdnsRRSet[]): Set<string> {
   );
 }
 
+/** An orphan must stay an orphan this long (two passes) before it's swept. */
+export const SWEEP_CONFIRM_MS = 60_000;
+/** API retry budget inside one DNS pass; past it the pass aborts and retries. */
+const PASS_API_BUDGET_MS = 30_000;
+const PASS_RETRY_MS = 30_000;
+
+/**
+ * Which sweep candidates to delete now. A candidate is deleted only once it
+ * has been a candidate for at least `confirmMs` (seen by an earlier pass), so
+ * one bad SeedDNSRecord listing can't delete records. `pending` (zone|key →
+ * first seen) is updated in place: new candidates are added, ones that are no
+ * longer candidates are dropped.
+ */
+export function confirmSweep(
+  zone: string,
+  candidates: { name: string; type: string }[],
+  pending: Map<string, number>,
+  now: number,
+  confirmMs = SWEEP_CONFIRM_MS,
+): { name: string; type: string }[] {
+  const prefix = `${zone}|`;
+  const current = new Set(candidates.map((c) => prefix + recordKey(c.name, c.type)));
+  for (const k of [...pending.keys()]) {
+    if (k.startsWith(prefix) && !current.has(k)) pending.delete(k);
+  }
+  const due: { name: string; type: string }[] = [];
+  for (const c of candidates) {
+    const k = prefix + recordKey(c.name, c.type);
+    const first = pending.get(k);
+    if (first === undefined) pending.set(k, now);
+    else if (now - first >= confirmMs) due.push(c);
+  }
+  return due;
+}
+
 /** Tagged rrsets that no SeedDNSRecord claims (`keep`): the ones to delete. */
 export function planSweep(rrsets: PdnsRRSet[], keep: Set<string>): { name: string; type: string }[] {
   return rrsets
@@ -127,20 +162,24 @@ async function resolveRecords(
   if (record.spec.sourceRef) {
     const ns = record.metadata?.namespace;
     if (!ns) return null;
+    // Only a missing Service means "no IP yet". Any other error (a 429
+    // during a write burst) aborts the pass: guessing would flip the record
+    // to Held/Pending for no reason.
+    let svc: k8s.V1Service;
     try {
-      const svc = await core.readNamespacedService({
-        name: record.spec.sourceRef.name,
-        namespace: ns,
-      });
-      const ingress = svc.status?.loadBalancer?.ingress;
-      if (ingress && ingress.length > 0) {
-        const ips = ingress.map((i) => i.ip).filter((ip): ip is string => !!ip);
-        if (ips.length > 0) {
-          return ips.map((ip) => ({ content: ip }));
-        }
+      svc = await withApiRetry(`read Service ${ns}/${record.spec.sourceRef.name}`,
+        () => core.readNamespacedService({ name: record.spec.sourceRef!.name, namespace: ns }),
+        PASS_API_BUDGET_MS);
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      throw err;
+    }
+    const ingress = svc.status?.loadBalancer?.ingress;
+    if (ingress && ingress.length > 0) {
+      const ips = ingress.map((i) => i.ip).filter((ip): ip is string => !!ip);
+      if (ips.length > 0) {
+        return ips.map((ip) => ({ content: ip }));
       }
-    } catch {
-      // Service not found or not ready
     }
     return null; // IP not yet assigned
   }
@@ -163,24 +202,33 @@ export function startDNSReconciler(
   instanceDomain: string,
 ): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let rerun = false;
+  // zone|name|type → when it was first seen as a sweep candidate.
+  const pendingSweep = new Map<string, number>();
 
   /**
    * Load all SeedDomains: "namespace|domain name" → phase. Keyed by namespace
-   * so a record can only use a domain its own namespace declares.
+   * so a record can only use a domain its own namespace declares. A missing
+   * CRD means no domains; any other error aborts the pass (an empty map would
+   * hold every domainRef record with a wrong reason).
    */
   async function loadDomainPhases(): Promise<Map<string, string>> {
     const phases = new Map<string, string>();
+    let items: SeedDomain[];
     try {
-      const result = await custom.listClusterCustomObject({
+      const result = await withApiRetry("list SeedDomains", () => custom.listClusterCustomObject({
         group: CRD_GROUP,
         version: CRD_VERSION,
         plural: "seeddomains",
-      }) as { items: SeedDomain[] };
-      for (const domain of result.items) {
-        phases.set(`${domain.metadata?.namespace ?? ""}|${domain.spec.name}`, domain.status?.phase ?? "Pending");
-      }
-    } catch {
-      // CRD may not exist yet
+      }), PASS_API_BUDGET_MS) as { items: SeedDomain[] };
+      items = result.items;
+    } catch (err) {
+      if (isNotFound(err)) return phases;
+      throw err;
+    }
+    for (const domain of items) {
+      phases.set(`${domain.metadata?.namespace ?? ""}|${domain.spec.name}`, domain.status?.phase ?? "Pending");
     }
     return phases;
   }
@@ -194,14 +242,31 @@ export function startDNSReconciler(
     return pdnsZone;
   }
 
+  /** One pass at a time; a trigger during a pass runs one more pass after it. */
   async function reconcile(): Promise<void> {
+    if (running) {
+      rerun = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        rerun = false;
+        await reconcilePass();
+      } while (rerun);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function reconcilePass(): Promise<void> {
     try {
       // List all SeedDNSRecords across all namespaces
-      const result = await custom.listClusterCustomObject({
+      const result = await withApiRetry("list SeedDNSRecords", () => custom.listClusterCustomObject({
         group: CRD_GROUP,
         version: CRD_VERSION,
         plural: CRD_PLURAL,
-      }) as { items: SeedDNSRecord[] };
+      }), PASS_API_BUDGET_MS) as { items: SeedDNSRecord[] };
 
       // Load domain phases for domainRef checks
       const domainPhases = await loadDomainPhases();
@@ -354,8 +419,12 @@ export function startDNSReconciler(
       // exist but can't be published right now are in keepByZone, so a
       // registrar/pdns/LB problem leaves their rrsets alone. Also learn which
       // tagged rrsets are present, to tell Held from Pending.
+      // Deletion needs two passes to agree (confirmSweep), and an empty
+      // SeedDNSRecord list never sweeps: it's far more likely a bad listing
+      // than every record deleted at once (clean up by hand if it's real).
       const allZones = new Set([pdnsZone, ...keepByZone.keys()]);
       const presentByZone = new Map<string, Set<string>>();
+      const sweepAllowed = records.length > 0;
       let totalSwept = 0;
       for (const zone of allZones) {
         const keep = keepByZone.get(zone) ?? new Set<string>();
@@ -368,17 +437,33 @@ export function startDNSReconciler(
           const zoneData = await zoneResp.json() as { rrsets: PdnsRRSet[] };
           presentByZone.set(zone, taggedKeys(zoneData.rrsets));
 
-          const toDelete: RRSet[] = planSweep(zoneData.rrsets, keep).map((k) => {
+          const candidates = planSweep(zoneData.rrsets, keep);
+          if (!sweepAllowed) {
+            if (candidates.length > 0) {
+              log("dns", `not sweeping ${candidates.length} tagged rrset(s) in ${zone}: the SeedDNSRecord list is empty`);
+            }
+            continue;
+          }
+          const due = confirmSweep(zone, candidates, pendingSweep, Date.now());
+          if (candidates.length > due.length) {
+            log("dns", `${candidates.length - due.length} orphan candidate(s) in ${zone} waiting for a second pass`);
+          }
+          const toDelete: RRSet[] = due.map((k) => {
             log("dns", `sweeping orphan ${k.type} ${k.name} from ${zone}`);
             return { name: k.name, type: k.type, ttl: 0, changetype: "DELETE", records: [] };
           });
 
           if (toDelete.length > 0) {
-            await fetch(`${pdnsApiUrl}/api/v1/servers/localhost/zones/${zone}`, {
+            const del = await fetch(`${pdnsApiUrl}/api/v1/servers/localhost/zones/${zone}`, {
               method: "PATCH",
               headers: { "X-API-Key": pdnsApiKey, "Content-Type": "application/json" },
               body: JSON.stringify({ rrsets: toDelete }),
             });
+            if (!del.ok) {
+              log("dns", `sweep delete in ${zone} failed (${del.status}): ${(await del.text()).slice(0, 300)}`);
+              continue;
+            }
+            for (const k of due) pendingSweep.delete(`${zone}|${recordKey(k.name, k.type)}`);
             totalSwept += toDelete.length;
           }
         } catch (err) {
@@ -423,29 +508,32 @@ export function startDNSReconciler(
         }
 
         try {
-          const existing = await custom.getNamespacedCustomObject({
-            group: CRD_GROUP,
-            version: CRD_VERSION,
-            namespace: ns,
-            plural: CRD_PLURAL,
-            name,
-          }) as SeedDNSRecord;
-          existing.status = status;
-          await custom.replaceNamespacedCustomObjectStatus({
-            group: CRD_GROUP,
-            version: CRD_VERSION,
-            namespace: ns,
-            plural: CRD_PLURAL,
-            name,
-            body: existing,
-          });
+          await replaceCustomStatus(custom, {
+            group: CRD_GROUP, version: CRD_VERSION, plural: CRD_PLURAL, namespace: ns, name,
+          }, status, PASS_API_BUDGET_MS);
         } catch (err) {
-          log("dns", `status update failed for ${name}: ${err}`);
+          if (isNotFound(err)) continue; // record deleted since the listing
+          // The API is still refusing after the retry budget: the rest would
+          // fail the same way. Statuses are recomputed from scratch, so a
+          // later pass writes whatever is still stale.
+          log("dns", `status update failed for ${name}, retrying the pass in ${PASS_RETRY_MS / 1000}s: ${err}`);
+          retryLater();
+          return;
         }
       }
     } catch (err) {
-      log("dns", `reconcile error: ${err}`);
+      log("dns", `reconcile error${err instanceof TransientApiError ? " (API unavailable)" : ""}, retrying in ${PASS_RETRY_MS / 1000}s: ${err}`);
+      retryLater();
     }
+  }
+
+  /** Run another pass in PASS_RETRY_MS unless one is already scheduled sooner. */
+  function retryLater(): void {
+    if (debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      reconcile();
+    }, PASS_RETRY_MS);
   }
 
   function scheduleReconcile(): void {

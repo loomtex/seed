@@ -10,7 +10,7 @@
 // k8s handles pod replacement, restart, and health.
 
 import * as k8s from "@kubernetes/client-node";
-import { loadKubeConfig, makeClients, deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, log, sleep, applyResource, applyDeployment, getOrNull, ignoreNotFound, withApiRetry, TransientApiError } from "../shared/kube.js";
+import { loadKubeConfig, makeClients, deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, log, sleep, applyResource, applyDeployment, getOrNull, ignoreNotFound, withApiRetry, TransientApiError, replaceCustomStatus } from "../shared/kube.js";
 import { LABELS, MANAGED_BY_VALUE, MANAGED_SELECTOR, ANNOTATIONS, seedLabels } from "../shared/labels.js";
 import type { ControllerConfig, DesiredState, InstanceState, IPv4Config, IPv6Config, SeedHostTask, SeedFlake, BuildResult, SeedDNSRecord, SeedDomain, CombineConfig, CombineDomainConfig } from "../shared/types.js";
 import { generateDeployment, generatePVC, generateService, generateIngressService, generateInstanceDNSRecords, generateDomainCRD } from "./manifests.js";
@@ -1060,20 +1060,12 @@ async function updateSeedFlakeStatus(
   name: string,
   status: SeedFlake["status"],
 ): Promise<void> {
-  const existing = await clients.custom.getClusterCustomObject({
+  await replaceCustomStatus(clients.custom, {
     group: "seed.loom.farm",
     version: "v1alpha1",
     plural: "seedflakes",
     name,
-  }) as SeedFlake;
-  existing.status = status;
-  await clients.custom.replaceClusterCustomObjectStatus({
-    group: "seed.loom.farm",
-    version: "v1alpha1",
-    plural: "seedflakes",
-    name,
-    body: existing,
-  });
+  }, status);
 }
 
 /**

@@ -17,9 +17,9 @@
 // registrar or pdns bug can't turn into a tight API loop.
 
 import * as k8s from "@kubernetes/client-node";
-import { log, recordEvent } from "../shared/kube.js";
+import { log, recordEvent, withApiRetry, replaceCustomStatus } from "../shared/kube.js";
 import type { SeedDomain, SeedDomainStatus } from "../shared/types.js";
-import {
+import { NameSiloError,
   checkAvailability,
   registerDomain,
   getDomainInfo,
@@ -159,16 +159,17 @@ export function retryDelayMs(failures: number): number {
 
 /**
  * Status after a failure: Degraded if the domain was ever provisioned,
- * otherwise Error. Bumps the failure count and schedules the retry.
+ * otherwise Error. Bumps the failure count and schedules the retry, no
+ * sooner than `minDelayMs` (a registrar's Retry-After).
  */
-export function failedStatus(status: SeedDomainStatus, message: string, now: Date): SeedDomainStatus {
+export function failedStatus(status: SeedDomainStatus, message: string, now: Date, minDelayMs = 0): SeedDomainStatus {
   const failures = (status.failures ?? 0) + 1;
   return {
     ...status,
     phase: status.provisionedAt ? "Degraded" : "Error",
     zoneReady: status.provisionedAt ? status.zoneReady : false,
     failures,
-    retryAt: new Date(now.getTime() + retryDelayMs(failures)).toISOString(),
+    retryAt: new Date(now.getTime() + Math.max(retryDelayMs(failures), minDelayMs)).toISOString(),
     message,
   };
 }
@@ -270,6 +271,14 @@ async function reconcileDomain(
         if (!namesilo) {
           return fail("registrar API key not configured");
         }
+        // Ownership first: an earlier attempt may have registered it and then
+        // failed to record that (a lost status write, a timeout after
+        // NameSilo acted). Registering again would at best error out.
+        const owned = await getDomainInfo(namesilo, name);
+        if (owned && owned.status) {
+          log(COMPONENT, `${name} is already in our account, not registering again`);
+          return { ...status, phase: "Registered", registered: true, expiresAt: owned.expires };
+        }
         const result = await registerDomain(namesilo, name, PLATFORM_NAMESERVERS);
         if (result.success) {
           return { ...status, phase: "Registered", registered: true };
@@ -364,7 +373,7 @@ async function reconcileDomain(
         return status;
     }
   } catch (err) {
-    return fail(String(err));
+    return failedStatus(status, String(err), now, err instanceof NameSiloError ? err.retryAfterMs : undefined);
   }
 }
 
@@ -401,11 +410,11 @@ export function startDomainController(
 
   async function reconcile(): Promise<void> {
     try {
-      const result = await custom.listClusterCustomObject({
+      const result = await withApiRetry("list SeedDomains", () => custom.listClusterCustomObject({
         group: CRD_GROUP,
         version: CRD_VERSION,
         plural: CRD_PLURAL,
-      }) as { items: SeedDomain[] };
+      })) as { items: SeedDomain[] };
 
       // Claims that overlap an older claim from another namespace (equal,
       // ancestor or descendant), or the instance domain, don't proceed.
@@ -430,29 +439,16 @@ export function startDomainController(
           const prev = domain.status;
           if (prev?.phase !== "Error" || prev?.message !== errMsg) {
             try {
-              const existing = await custom.getNamespacedCustomObject({
-                group: CRD_GROUP,
-                version: CRD_VERSION,
-                namespace: ns,
-                plural: CRD_PLURAL,
-                name,
-              }) as SeedDomain;
-              existing.status = {
+              await replaceCustomStatus(custom, {
+                group: CRD_GROUP, version: CRD_VERSION, plural: CRD_PLURAL, namespace: ns, name,
+              }, {
                 phase: "Error",
                 registered: false,
                 nsConfigured: false,
                 zoneReady: false,
                 message: errMsg,
                 lastSyncedAt: new Date().toISOString(),
-              };
-              await custom.replaceNamespacedCustomObjectStatus({
-                group: CRD_GROUP,
-                version: CRD_VERSION,
-                namespace: ns,
-                plural: CRD_PLURAL,
-                name,
-                body: existing,
-              });
+              } satisfies SeedDomainStatus);
               log(COMPONENT, `${domain.spec.name}: conflict — ${errMsg}`);
             } catch (err) {
               log(COMPONENT, `conflict status update failed for ${name}: ${err}`);
@@ -475,23 +471,12 @@ export function startDomainController(
 
         // Always record the pass (lastSyncedAt drives the daily refresh)
         const phaseChanged = newStatus.phase !== domain.status?.phase;
+        // A lost write here means the next pass redoes this step (cheap:
+        // the registrar lookups are cached), so retry it properly.
         try {
-          const existing = await custom.getNamespacedCustomObject({
-            group: CRD_GROUP,
-            version: CRD_VERSION,
-            namespace: ns,
-            plural: CRD_PLURAL,
-            name,
-          }) as SeedDomain;
-          existing.status = newStatus;
-          await custom.replaceNamespacedCustomObjectStatus({
-            group: CRD_GROUP,
-            version: CRD_VERSION,
-            namespace: ns,
-            plural: CRD_PLURAL,
-            name,
-            body: existing,
-          });
+          await replaceCustomStatus(custom, {
+            group: CRD_GROUP, version: CRD_VERSION, plural: CRD_PLURAL, namespace: ns, name,
+          }, newStatus);
           if (phaseChanged) {
             log(COMPONENT, `${domain.spec.name}: ${domain.status?.phase ?? "new"} → ${newStatus.phase}`);
             // Emit k8s Event for phase transitions

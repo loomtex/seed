@@ -33,6 +33,13 @@ describe("retryDelayMs", () => {
 });
 
 describe("failedStatus", () => {
+  it("waits at least a registrar's Retry-After", () => {
+    const s = failedStatus(makeStatus({ phase: "Registered" }), "rate limited", NOW, 600_000);
+    assert.equal(s.retryAt, new Date(NOW.getTime() + 600_000).toISOString());
+    const t = failedStatus(makeStatus({ phase: "Registered" }), "rate limited", NOW, 1_000);
+    assert.equal(t.retryAt, new Date(NOW.getTime() + 30_000).toISOString(), "backoff wins when longer");
+  });
+
   it("is Error for a domain that never reached ZoneReady", () => {
     const s = failedStatus(makeStatus({ phase: "Registered" }), "boom", NOW);
     assert.equal(s.phase, "Error");

@@ -210,18 +210,38 @@ export function isRetryableApiError(err: unknown): boolean {
 export class TransientApiError extends Error {}
 
 /**
- * Run a k8s API operation, retrying retryable errors with backoff for up to
- * ~2 minutes. The op should be a whole read-then-write step so a 409 retry
- * re-reads. Throws the original error if it isn't retryable, or
- * TransientApiError once the budget runs out.
+ * How long the server asked us to wait, in ms: the Retry-After header, or a
+ * Status body's details.retryAfterSeconds (the apiserver's 429 "storage is
+ * (re)initializing" sends both). Undefined if it said nothing usable.
  */
-export async function withApiRetry<T>(desc: string, op: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + 120_000;
-  for (let delay = 1000; ; delay = Math.min(delay * 2, 15_000)) {
+export function retryAfterMs(err: unknown): number | undefined {
+  const e = err as { headers?: Record<string, unknown>; body?: unknown } | null;
+  const header = e?.headers?.["retry-after"] ?? e?.headers?.["Retry-After"];
+  const fromHeader = typeof header === "string" ? Number(header) : typeof header === "number" ? header : NaN;
+  if (Number.isFinite(fromHeader) && fromHeader >= 0) return fromHeader * 1000;
+  let body = e?.body;
+  if (typeof body === "string") {
+    try { body = JSON.parse(body); } catch { body = undefined; }
+  }
+  const secs = (body as { details?: { retryAfterSeconds?: unknown } } | undefined)?.details?.retryAfterSeconds;
+  return typeof secs === "number" && secs >= 0 ? secs * 1000 : undefined;
+}
+
+/**
+ * Run a k8s API operation, retrying retryable errors with backoff for up to
+ * `budgetMs` (default ~2 minutes). A server-requested Retry-After is honored
+ * when it's longer than the backoff step. The op should be a whole
+ * read-then-write step so a 409 retry re-reads. Throws the original error if
+ * it isn't retryable, or TransientApiError once the budget runs out.
+ */
+export async function withApiRetry<T>(desc: string, op: () => Promise<T>, budgetMs = 120_000): Promise<T> {
+  const deadline = Date.now() + budgetMs;
+  for (let step = 1000; ; step = Math.min(step * 2, 15_000)) {
     try {
       return await op();
     } catch (err) {
       if (!isRetryableApiError(err)) throw err;
+      const delay = Math.max(step, retryAfterMs(err) ?? 0);
       if (Date.now() + delay > deadline) {
         throw new TransientApiError(`${desc}: ${err}`, { cause: err });
       }
@@ -229,6 +249,42 @@ export async function withApiRetry<T>(desc: string, op: () => Promise<T>): Promi
       await sleep(delay);
     }
   }
+}
+
+/** Where a custom object lives (namespace omitted for cluster-scoped kinds). */
+export interface CustomObjectRef {
+  group: string;
+  version: string;
+  plural: string;
+  name: string;
+  namespace?: string;
+}
+
+/**
+ * Replace a custom object's status: read, set status, replaceStatus, as one
+ * withApiRetry step (a 409 or 429 retry re-reads). A status write that gives
+ * up is lost until the caller recomputes it, so callers re-run later rather
+ * than assume it landed.
+ */
+export async function replaceCustomStatus<S>(
+  custom: k8s.CustomObjectsApi,
+  ref: CustomObjectRef,
+  status: S,
+  budgetMs?: number,
+): Promise<void> {
+  const where = `${ref.plural}/${ref.namespace ? `${ref.namespace}/` : ""}${ref.name}`;
+  await withApiRetry(`status update ${where}`, async () => {
+    const { namespace, ...base } = ref;
+    if (namespace) {
+      const existing = await custom.getNamespacedCustomObject({ ...base, namespace }) as { status?: S };
+      existing.status = status;
+      await custom.replaceNamespacedCustomObjectStatus({ ...base, namespace, body: existing });
+    } else {
+      const existing = await custom.getClusterCustomObject(base) as { status?: S };
+      existing.status = status;
+      await custom.replaceClusterCustomObjectStatus({ ...base, body: existing });
+    }
+  }, budgetMs);
 }
 
 /**

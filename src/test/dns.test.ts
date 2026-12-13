@@ -11,6 +11,7 @@ import {
 import type { SeedMeta, CombineDomainConfig } from "../shared/types.js";
 import {
   blockedState,
+  confirmSweep,
   domainBlockedReason,
   planSweep,
   recordKey,
@@ -399,5 +400,37 @@ describe("DNS sweep and record state", () => {
     assert.match(domainBlockedReason("loom.farm", "Degraded"), /Degraded/);
     assert.match(domainBlockedReason("loom.farm", "Registered"), /phase: Registered/);
     assert.match(domainBlockedReason("loom.farm", undefined), /no SeedDomain loom\.farm in this namespace/);
+  });
+});
+
+describe("confirmSweep", () => {
+  const a = { name: "a.loom.farm.", type: "AAAA" };
+  const b = { name: "b.loom.farm.", type: "AAAA" };
+
+  it("deletes nothing on the first pass that sees an orphan", () => {
+    const pending = new Map<string, number>();
+    assert.deepEqual(confirmSweep("loom.farm.", [a, b], pending, 1_000, 60_000), []);
+    assert.equal(pending.size, 2);
+  });
+
+  it("deletes an orphan a later pass still sees after the confirm time", () => {
+    const pending = new Map<string, number>();
+    confirmSweep("loom.farm.", [a, b], pending, 1_000, 60_000);
+    assert.deepEqual(confirmSweep("loom.farm.", [a, b], pending, 30_000, 60_000), [], "too soon");
+    assert.deepEqual(confirmSweep("loom.farm.", [a, b], pending, 61_000, 60_000), [a, b]);
+  });
+
+  it("forgets a candidate whose record came back", () => {
+    const pending = new Map<string, number>();
+    confirmSweep("loom.farm.", [a, b], pending, 1_000, 60_000);
+    confirmSweep("loom.farm.", [b], pending, 2_000, 60_000); // a is claimed again
+    assert.deepEqual(confirmSweep("loom.farm.", [a, b], pending, 61_000, 60_000), [b], "a restarts its wait");
+  });
+
+  it("keeps zones apart", () => {
+    const pending = new Map<string, number>();
+    confirmSweep("loom.farm.", [a], pending, 1_000, 60_000);
+    confirmSweep("seed-demo.online.", [], pending, 2_000, 60_000);
+    assert.deepEqual(confirmSweep("loom.farm.", [a], pending, 61_000, 60_000), [a]);
   });
 });
