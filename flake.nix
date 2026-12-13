@@ -181,6 +181,19 @@
       age = pinned.age;
       age-plugin-tpm = pinned.age-plugin-tpm;
 
+      # age-plugin-tpm 1.0.1 + Foxboron/age-plugin-tpm#52 (head e0a4714,
+      # unmerged): built against filippo.io/age 1.4, decrypts p256tagv2 as
+      # well as p256tag, and wraps age1tpm1 recipients as p256tagv2. The
+      # migration runs decryptors first: guests (instance-base.nix) use
+      # this, and the encryptors (controller EST, tpm-backfill, sops) stay
+      # on the pins above until every guest has it. infra/crypto-toolchain.md.
+      age-plugin-tpm-p256tagv2 = (prev.age-plugin-tpm.override { age = prev.age; }).overrideAttrs (old: {
+        pname = "age-plugin-tpm-p256tagv2";
+        patches = (old.patches or []) ++ [ ./patches/age-plugin-tpm-p256tagv2.patch ];
+        vendorHash = "sha256-3mowMNt8brgxyxagoDRZpO2CFlyG2FbyPhTXnWBbWmU=";
+        meta = old.meta // { broken = false; };
+      });
+
       # Zitadel v4 — nixpkgs is stuck on v2.71.7
       zitadel = final.callPackage ./pkgs/zitadel/package.nix {};
 

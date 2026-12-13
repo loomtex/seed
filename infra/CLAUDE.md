@@ -16,6 +16,7 @@ orchestrator.** The key files are:
 - `states.md` — How to get there (state model, transitions, detection rules)
 - `.state/atl1.md` — Where we are now (runtime state, tracked over time by git)
 - `upgrades.md` — How to roll a change onto running nodes (canary, gates, change types); same living-document rule
+- `crypto-toolchain.md` — Changing age / age-plugin-tpm / sops versions: decryptors (guests) before encryptors (controller EST, sops), compat matrix on a scratch TPM
 
 Read `cluster.nix` to know the desired end state. Read `states.md` to
 understand the lifecycle transitions. Probe the actual infrastructure
@@ -44,6 +45,7 @@ infra/
 ├── cluster.nix            # Hardware inventory + desired topology
 ├── states.md              # State model + transition definitions
 ├── upgrades.md            # Upgrade narrative (branch → canary → master → nodes)
+├── crypto-toolchain.md    # age/plugin/sops changes: decryptors before encryptors
 ├── CLAUDE.md              # This file — agent context
 ├── .sops.yaml             # Secret encryption rules
 ├── .gitignore

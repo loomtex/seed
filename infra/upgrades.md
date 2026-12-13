@@ -418,6 +418,13 @@ nodes over one at a time, delete the old entity only once no mon session
 uses it (`ceph tell mon.<id> sessions -f json`). See the 2026-12 aes256k
 rotation in the run log.
 
+**Crypto toolchain (age, age-plugin-tpm, sops).** Guests decrypt what the
+controller (EST) and operators (sops) encrypt, so a version change that
+alters the wire format ships in two commits: guests first, encryptors after
+every guest has moved. `crypto-toolchain.md` has the order, the compat
+matrix and the 2026-12 p256tagv2 example. A nixpkgs bump that moves these
+packages is one of these too: hold them (overlay) until it's done.
+
 **nixpkgs channel (root or infra flake).** Combination of all of the above;
 also rebuilds every instance image when the root flake's nixpkgs moves, so
 the master push redeploys all instances. Canary, and expect it to take a

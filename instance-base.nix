@@ -6,6 +6,11 @@
 { lib, pkgs, config, ... }:
 
 let
+  # Guests decrypt p256tagv2 ahead of the encryptors moving to age 1.4
+  # (decryptors first; infra/crypto-toolchain.md). Back to pkgs.age-plugin-tpm
+  # once the overlay's age-plugin-tpm is the patched one.
+  agePluginTpm = pkgs.age-plugin-tpm-p256tagv2;
+
   # EST certificate enrollment script — obtains a SPIFFE identity cert from
   # the platform EST endpoint using vTPM attestation.
   #
@@ -193,7 +198,7 @@ in {
     bashInteractive
     util-linux
     age
-    age-plugin-tpm
+    agePluginTpm
     tpm2-tools
     tpm2-openssl
     sops
@@ -240,7 +245,7 @@ in {
     serviceConfig = {
       Type = "oneshot";
       ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p /seed/tpm";
-      ExecStart = "${pkgs.age-plugin-tpm}/bin/age-plugin-tpm --generate -o /seed/tpm/age-identity";
+      ExecStart = "${agePluginTpm}/bin/age-plugin-tpm --generate -o /seed/tpm/age-identity";
       RemainAfterExit = true;
     };
   };
@@ -254,7 +259,7 @@ in {
     after = [ "seed-tpm-init.service" "network-online.target" ];
     wants = [ "network-online.target" ];
     requires = [ "seed-tpm-init.service" ];
-    path = [ pkgs.age-plugin-tpm ];
+    path = [ agePluginTpm ];
     unitConfig = {
       # Retry up to 5 times within 5 minutes on boot failures
       StartLimitIntervalSec = 300;
@@ -286,7 +291,7 @@ in {
     description = "Renew SPIFFE identity certificate via EST";
     after = [ "seed-cert-enroll.service" ];
     requires = [ "seed-cert-enroll.service" ];
-    path = [ pkgs.age-plugin-tpm ];
+    path = [ agePluginTpm ];
     serviceConfig = {
       Type = "oneshot";
       EnvironmentFile = "/run/seed/env";
@@ -299,7 +304,7 @@ in {
   # Default sops-nix to use the TPM-backed age identity provisioned by seed-tpm-init.
   # Instances using sops.secrets.* will decrypt via their unique vTPM key automatically.
   sops.age.keyFile = lib.mkDefault "/seed/tpm/age-identity";
-  sops.age.plugins = lib.mkDefault [ pkgs.age-plugin-tpm ];
+  sops.age.plugins = lib.mkDefault [ agePluginTpm ];
 
   # Trust the platform CA if mounted by the controller.
   # NixOS creates /etc/ssl/certs/ca-certificates.crt as a symlink to the nix
