@@ -187,6 +187,16 @@ A failure releases the Lease like any failed upgrade (`UpgradeFailed`): read
 Requires the canary node's own system to already have upgrade-ref support
 in `seed-upgrade.sh` (rolled out 2026-12; true for all nodes since then).
 
+**When only the controller node changes** (seed platform changes: controller
+or host-agent images, the controller Deployment's env such as EST's
+`PATH`), the non-controller nodes' toplevels come out identical to what
+they run (`readlink -f /run/current-system` = the built path at
+`prepared`), and a canary there tests nothing. With the operator's OK,
+canary the controller node itself (same `upgrade-ref` annotations; run
+kubectl from another node) and verify what it reconciles onto the cluster.
+2026-12-13 age 1.4 phase 2 did this. Known gap: node (NixOS/k8s) changes and
+seed platform changes need separate paths in this narrative.
+
 **Re-running the canary** (a fix pushed to the branch after a canary,
 while the canary still holds the Lease): go back to `prepared` (build all
 three nodes from the new commit, closure diff on the canary against its
