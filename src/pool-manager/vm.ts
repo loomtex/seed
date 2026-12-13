@@ -53,6 +53,156 @@ export class VmUnavailableError extends Error {}
 const CLH_TIMEOUT_MS = 30_000;
 
 /**
+ * How long a resumed guest gets to answer CONNECT on the command port. Its
+ * init needs ~1.5 s after resume; one that hasn't answered in 30 s isn't
+ * going to (2026-12: the old 50 x 5 s retry held a reconcile for 4m20s).
+ */
+export const VSOCK_CONNECT_DEADLINE_MS = 30_000;
+/** One CONNECT attempt; a live guest without a listener refuses at once. */
+export const VSOCK_ATTEMPT_TIMEOUT_MS = 5_000;
+const VSOCK_RETRY_DELAY_MS = 200;
+/** Serial console bytes kept per VM for failure reports. */
+const CONSOLE_TAIL_BYTES = 8192;
+
+/**
+ * Connect to a guest vsock port via CLH's hybrid vsock CONNECT protocol:
+ * connect to the main vsock unix socket, send "CONNECT <port>\n", wait for
+ * "OK <local_port>\n"; the connection is then bridged to the guest port.
+ */
+export function vsockConnect(vsockSocket: string, port: number, timeoutMs = VSOCK_ATTEMPT_TIMEOUT_MS): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection({ path: vsockSocket });
+    let response = "";
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.destroy();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => fail(new Error(`vsock CONNECT ${port} timed out`)), timeoutMs);
+
+    conn.on("connect", () => {
+      conn.write(`CONNECT ${port}\n`);
+    });
+
+    const onData = (chunk: Buffer) => {
+      response += chunk.toString();
+      const newlineIdx = response.indexOf("\n");
+      if (newlineIdx === -1) return;
+      const line = response.slice(0, newlineIdx).trim();
+      if (!line.startsWith("OK")) {
+        fail(new Error(`vsock CONNECT ${port} rejected: ${line}`));
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      conn.removeListener("data", onData);
+      conn.removeAllListeners("error");
+      conn.removeAllListeners("close");
+      conn.pause();
+      // Bytes after the OK line belong to the caller: hand them back.
+      const remaining = response.slice(newlineIdx + 1);
+      if (remaining) conn.unshift(Buffer.from(remaining));
+      resolve(conn);
+    };
+    conn.on("data", onData);
+    conn.on("error", (err) => fail(new Error(`vsock CONNECT ${port} error: ${err.message}`)));
+    conn.on("close", () => fail(new Error(`vsock CONNECT ${port} closed before OK`)));
+  });
+}
+
+/**
+ * CONNECT with retries until the guest listener answers or the deadline
+ * passes. Past the deadline nothing ran in the VM: VmUnavailableError.
+ */
+export async function connectGuest(
+  vsockSocket: string,
+  port: number,
+  deadlineMs = VSOCK_CONNECT_DEADLINE_MS,
+  attemptMs = VSOCK_ATTEMPT_TIMEOUT_MS,
+): Promise<net.Socket> {
+  const end = Date.now() + deadlineMs;
+  let attempts = 0;
+  let last = "";
+  for (;;) {
+    const left = end - Date.now();
+    if (left <= 0) {
+      throw new VmUnavailableError(
+        `guest command port ${port} not answering after ${deadlineMs}ms (${attempts} CONNECT attempts, last: ${last})`,
+      );
+    }
+    attempts++;
+    try {
+      return await vsockConnect(vsockSocket, port, Math.min(attemptMs, left));
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+    await sleep(Math.min(VSOCK_RETRY_DELAY_MS, Math.max(0, end - Date.now())));
+  }
+}
+
+/**
+ * Send the request over a connected command channel and read the one-line
+ * JSON result. Settles exactly once: a result, a timeout, a socket error,
+ * or the guest closing the connection without a result (the command agent
+ * died; whether the command ran is unknown, so this is not a
+ * VmUnavailableError).
+ */
+export function runOnChannel(conn: net.Socket, request: ExecRequest, timeoutMs: number): Promise<ExecResult> {
+  return new Promise<ExecResult>((resolve, reject) => {
+    let data = "";
+    let settled = false;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.destroy();
+      fn();
+    };
+
+    const timer = setTimeout(
+      () => settle(() => reject(new Error(`exec timed out after ${timeoutMs}ms`))),
+      timeoutMs,
+    );
+
+    conn.on("data", (chunk) => {
+      data += chunk.toString();
+      const newlineIdx = data.indexOf("\n");
+      if (newlineIdx === -1) return;
+      const line = data.slice(0, newlineIdx);
+      settle(() => {
+        try {
+          resolve(JSON.parse(line) as ExecResult);
+        } catch {
+          reject(new Error(`invalid JSON from guest: ${line.slice(0, 500)}`));
+        }
+      });
+    });
+
+    conn.on("error", (err) => settle(() => reject(new Error(`vsock connection error: ${err.message}`))));
+
+    conn.on("close", () => settle(() => {
+      const rest = data.trim();
+      if (!rest) {
+        reject(new Error("guest closed the command channel without a result"));
+        return;
+      }
+      try {
+        resolve(JSON.parse(rest) as ExecResult);
+      } catch {
+        reject(new Error(`incomplete response from guest: ${rest.slice(0, 500)}`));
+      }
+    }));
+
+    conn.write(JSON.stringify(request) + "\n");
+    conn.resume();
+  });
+}
+
+/**
  * Make an HTTP request to CLH's unix socket API.
  * CLH exposes its API on a unix socket at <workDir>/clh-api.sock.
  * A CLH that stops answering (seen on vm.resume) must fail the request:
@@ -120,6 +270,9 @@ export class VmInstance {
   private clhApiSocket: string;
   private vsockSocket: string;
   private destroyed = false;
+  /** Last CONSOLE_TAIL_BYTES of CLH stdout (the guest serial console). */
+  private console: Buffer[] = [];
+  private consoleBytes = 0;
 
   constructor(
     private config: VmConfig,
@@ -355,122 +508,35 @@ export class VmInstance {
       throw new VmUnavailableError(`vsock socket not ready: ${this.vsockSocket}`);
     }
 
-    // Retry CONNECT until the guest listener is ready
-    const connectWithRetry = async (): Promise<net.Socket> => {
-      const maxRetries = 50; // 50 * 200ms = 10s
-      for (let i = 0; i < maxRetries; i++) {
-        try {
-          return await this.vsockConnect(6001);
-        } catch (err) {
-          if (i === maxRetries - 1) {
-            throw new VmUnavailableError(err instanceof Error ? err.message : String(err), { cause: err });
-          }
-          await sleep(200);
-        }
-      }
-      throw new Error("unreachable");
-    };
-
-    const conn = await connectWithRetry();
+    let conn: net.Socket;
+    try {
+      conn = await connectGuest(this.vsockSocket, 6001);
+    } catch (err) {
+      this.reportConsole("guest never answered on the command port");
+      throw err;
+    }
     log(COMPONENT, "vsock CONNECT 6001 succeeded", this.slotId);
 
-    return new Promise<ExecResult>((resolve, reject) => {
-      const timeout = request.timeout ?? 120_000;
-      let data = "";
-
-      const timer = setTimeout(() => {
-        conn.destroy();
-        reject(new Error(`exec timed out after ${timeout}ms`));
-      }, timeout + 5_000);
-
-      // Send the command
-      conn.write(JSON.stringify(request) + "\n");
-
-      conn.on("data", (chunk) => {
-        data += chunk.toString();
-        const newlineIdx = data.indexOf("\n");
-        if (newlineIdx !== -1) {
-          clearTimeout(timer);
-          try {
-            const result = JSON.parse(data.slice(0, newlineIdx)) as ExecResult;
-            conn.destroy();
-            resolve(result);
-          } catch (err) {
-            conn.destroy();
-            reject(new Error(`invalid JSON from guest: ${data.slice(0, newlineIdx)}`));
-          }
-        }
-      });
-
-      conn.on("error", (err) => {
-        clearTimeout(timer);
-        reject(new Error(`vsock connection error: ${err.message}`));
-      });
-
-      conn.on("close", () => {
-        clearTimeout(timer);
-        if (data.trim()) {
-          try {
-            resolve(JSON.parse(data.trim()) as ExecResult);
-          } catch {
-            reject(new Error(`incomplete response from guest: ${data}`));
-          }
-        }
-      });
-    });
+    try {
+      const result = await runOnChannel(conn, request, (request.timeout ?? 120_000) + 5_000);
+      // The guest init notes recoveries (PCI rescans for lost hotplugs).
+      const notes = this.consoleTail().split("\n").filter((l) => l.includes("pool-init:"));
+      if (notes.length > 0) log(COMPONENT, `guest init: ${notes.map((l) => l.trim()).join(" / ")}`, this.slotId);
+      return result;
+    } catch (err) {
+      this.reportConsole(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
   }
 
-  /**
-   * Connect to a guest vsock port via CLH's hybrid vsock CONNECT protocol.
-   * Sends "CONNECT <port>\n" and waits for "OK <local_port>\n".
-   */
-  private vsockConnect(port: number): Promise<net.Socket> {
-    return new Promise((resolve, reject) => {
-      const conn = net.createConnection({ path: this.vsockSocket });
-      let response = "";
+  /** The tail of the guest's serial console (kernel messages: oopses, panics). */
+  consoleTail(): string {
+    return Buffer.concat(this.console).toString("utf-8");
+  }
 
-      const timer = setTimeout(() => {
-        conn.destroy();
-        reject(new Error(`vsock CONNECT ${port} timed out`));
-      }, 5_000);
-
-      conn.on("connect", () => {
-        conn.write(`CONNECT ${port}\n`);
-      });
-
-      conn.on("data", (chunk) => {
-        response += chunk.toString();
-        const newlineIdx = response.indexOf("\n");
-        if (newlineIdx !== -1) {
-          clearTimeout(timer);
-          const line = response.slice(0, newlineIdx).trim();
-          if (line.startsWith("OK")) {
-            // Remove the data listener — caller will set up their own
-            conn.removeAllListeners("data");
-            // If there's data after the OK line, buffer it
-            const remaining = response.slice(newlineIdx + 1);
-            resolve(conn);
-            // Re-emit any remaining data after the OK line
-            if (remaining) {
-              conn.emit("data", Buffer.from(remaining));
-            }
-          } else {
-            conn.destroy();
-            reject(new Error(`vsock CONNECT ${port} rejected: ${line}`));
-          }
-        }
-      });
-
-      conn.on("error", (err) => {
-        clearTimeout(timer);
-        reject(new Error(`vsock CONNECT ${port} error: ${err.message}`));
-      });
-
-      conn.on("close", () => {
-        clearTimeout(timer);
-        reject(new Error(`vsock CONNECT ${port} closed before OK`));
-      });
-    });
+  private reportConsole(why: string): void {
+    const tail = this.consoleTail().trim();
+    log(COMPONENT, `${why}; guest console tail: ${tail ? `\n${tail}` : "(empty)"}`, this.slotId);
   }
 
   /**
@@ -533,6 +599,20 @@ export class VmInstance {
       stdio: ["ignore", "pipe", "pipe"],
       detached: false,
     });
+
+    // stdout is the guest serial console (--serial tty). Always drain it:
+    // an unread pipe fills up and blocks CLH, and with it the guest.
+    if (label.startsWith("clh")) {
+      child.stdout?.on("data", (data: Buffer) => {
+        this.console.push(data);
+        this.consoleBytes += data.length;
+        while (this.consoleBytes > CONSOLE_TAIL_BYTES && this.console.length > 1) {
+          this.consoleBytes -= this.console.shift()!.length;
+        }
+      });
+    } else {
+      child.stdout?.resume();
+    }
 
     child.stderr?.on("data", (data: Buffer) => {
       const msg = data.toString().trim();

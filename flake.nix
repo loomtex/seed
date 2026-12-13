@@ -522,7 +522,7 @@
 
         # Full static busybox for pre-virtiofs phase (needs mount, sleep, etc.)
         cp ${pkgs.pkgsStatic.busybox}/bin/busybox rootfs/bin/busybox
-        for cmd in sh mount umount mkdir sleep cat echo ls ln chmod cp; do
+        for cmd in sh mount umount mkdir sleep cat echo ls ln chmod cp poweroff; do
           ln -s busybox rootfs/bin/$cmd
         done
 
@@ -552,12 +552,56 @@ echo ready > /tmp/.pool-ready
 # Additional mounts (nixvar, nixcache, PVC storage, etc.) are
 # specified per-request in the JSON command and mounted by the agent.
 
-# Wait for nixstore virtiofs (hotplugged after restore)
+# KERN_ERR so it reaches the serial console under "quiet": the pool
+# manager keeps the console tail and logs these lines.
+log() { echo "<3>pool-init: $*" > /dev/kmsg; }
+
+# vsock and virtiofs are hotplugged after resume. If the guest misses the
+# ACPI hotplug event (2026-12-13: AE_AML_LOOP_TIMEOUT when the restored
+# guest's clock jump landed inside the event's AML loop; the pool manager
+# now hotplugs only after the jump), the devices stay invisible and the old
+# loop here spun forever on "tag <nixstore> not found". Fallback: after 1 s
+# without the device, rescan the PCI bus every second.
+# The fallback arms only after a clock leap. The template VM is snapshotted
+# inside this loop, so the loop can't tell "waiting since template boot"
+# from "waiting since resume" by counting; but a restored VM whose snapshot
+# is old shows a clock leap (more than 1 s between two 100 ms polls), and
+# that is also the only case that loses the hotplug event (the ACPI loop
+# timeout needs a leap of 30 s or more). Young snapshots barely leap and
+# never need it. Unarmed, a missing device is left to the pool manager's
+# 30 s CONNECT deadline.
+armed=0
+rescans=0
+uptime_cs() { read -r up _ < /proc/uptime; echo $(( ''${up%.*} * 100 + 1''${up#*.} - 100 )); }
+wait_dev() { # <description> <test command...>; gives up 30 s after arming
+  desc="$1"; shift
+  ticks=0
+  last=$(uptime_cs)
+  until "$@" 2>/dev/null; do
+    now=$(uptime_cs)
+    if [ $((now - last)) -gt 100 ]; then armed=1; ticks=0; rescans=0; fi
+    last=$now
+    if [ "$armed" = 1 ]; then
+      ticks=$((ticks + 1))
+      if [ "$ticks" -ge 300 ]; then
+        log "$desc still not present after 30s and $rescans PCI rescan(s), giving up"
+        return 1
+      fi
+      if [ $((ticks % 10)) -eq 0 ]; then
+        rescans=$((rescans + 1))
+        log "$desc not present $((ticks / 10))s after resume, PCI rescan $rescans"
+        echo 1 > /sys/bus/pci/rescan
+      fi
+    fi
+    sleep 0.1
+  done
+}
+vsock_bound() { ls -d /sys/bus/virtio/drivers/vmw_vsock_virtio_transport/virtio* >/dev/null 2>&1; }
+
 mkdir -p /tmp/nix-lower /tmp/store-upper /tmp/store-work
-while true; do
-  mount -t virtiofs nixstore /tmp/nix-lower 2>/dev/null && break
-  sleep 0.1
-done
+wait_dev "virtiofs nixstore" mount -t virtiofs nixstore /tmp/nix-lower
+wait_dev "vsock device" vsock_bound
+[ "$rescans" -gt 0 ] && log "devices present after $rescans PCI rescan(s)"
 
 # Overlay: writable nix store (tmpfs upper for lock files + new paths,
 # virtiofs lower for existing store paths). Required because nix creates
@@ -610,9 +654,6 @@ for d in /nix/store/*-nss-cacert*/etc/ssl/certs; do
     break
   fi
 done
-
-# Command agent: listen on vsock port 6001 for one command.
-socat VSOCK-LISTEN:6001,reuseaddr EXEC:'/bin/sh /run/cmd-agent.sh' &
 
 # Write the command agent script
 cat > /run/cmd-agent.sh << 'AGENT'
@@ -670,11 +711,18 @@ jq -nc --argjson exitCode "$exit_code" \
   '{exitCode: $exitCode, stdout: $stdout, stderr: $stderr}'
 AGENT
 
+# Command agent: listen on vsock port 6001 for one command. Started only
+# now that cmd-agent.sh exists: a CONNECT that lands earlier would run a
+# missing script and close the channel without a result.
+socat VSOCK-LISTEN:6001,reuseaddr EXEC:'/bin/sh /run/cmd-agent.sh' &
+
 # Wait for the socat command agent to finish
 wait
 
-# Halt — VM will be destroyed by pool manager
-poweroff -f 2>/dev/null || true
+# Halt; the pool manager destroys the VM anyway. init must never exit (the
+# kernel panics and the vCPU spins until someone kills the VM).
+poweroff -f
+while true; do sleep 3600; done
 INITEOF
         chmod +x rootfs/init
 

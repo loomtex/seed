@@ -33,31 +33,50 @@ interface ExecResponse {
 }
 
 /**
+ * Time the pool manager may take on top of the command's own timeout: slot
+ * wait, VM restore + hotplug (~1 s), the guest CONNECT deadline (30 s), and
+ * its own 5 s exec grace.
+ */
+export const POOL_OVERHEAD_MS = 90_000;
+
+/**
  * Execute a command in a pool VM. Pool infrastructure failures (unreachable,
- * or 503: no VM came up, so nothing ran) throw TransientApiError so the
- * reconcile is retried with backoff instead of waiting for the next push.
+ * no answer in time, or 503: no VM came up, so nothing ran) throw
+ * TransientApiError so the reconcile is retried with backoff instead of
+ * waiting for the next push. A pool manager that never answers fails the
+ * request after the command's timeout + POOL_OVERHEAD_MS (evals are
+ * idempotent, so the retry is safe).
  */
 export async function poolExec(
   poolUrl: string,
   request: ExecRequest,
+  overheadMs = POOL_OVERHEAD_MS,
 ): Promise<ExecResponse> {
+  const limitMs = (request.timeout ?? 120_000) + overheadMs;
+  const signal = AbortSignal.timeout(limitMs);
   let resp: Response;
+  let text: string;
   try {
     resp = await fetch(`${poolUrl}/exec`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
+      signal,
     });
+    text = await resp.text();
   } catch (err) {
+    if (signal.aborted) {
+      throw new TransientApiError(`pool manager did not answer within ${limitMs}ms`, { cause: err });
+    }
     throw new TransientApiError(`pool manager unreachable: ${err}`, { cause: err });
   }
 
   if (!resp.ok) {
-    const msg = `pool manager returned ${resp.status}: ${await resp.text()}`;
+    const msg = `pool manager returned ${resp.status}: ${text}`;
     throw resp.status === 503 ? new TransientApiError(msg) : new Error(msg);
   }
 
-  return (await resp.json()) as ExecResponse;
+  return JSON.parse(text) as ExecResponse;
 }
 
 /**

@@ -4,14 +4,17 @@
 // then copies it to N slot directories.
 //
 // On each /exec request: picks an idle slot, restores from snapshot,
-// hotplugs virtiofs (nix store + daemon socket), resumes, runs command, destroys,
-// and refills the slot from the golden snapshot.
+// resumes, hotplugs vsock + virtiofs (nix store, nix var, fetcher cache),
+// runs the command, destroys, and refills the slot from the golden snapshot.
 
 import { mkdir, rm, cp } from "node:fs/promises";
-import { log } from "../shared/kube.js";
+import { log, sleep } from "../shared/kube.js";
 import { VmInstance, VmUnavailableError, type VmConfig, type MountSpec, type ExecRequest, type ExecResult } from "./vm.js";
 
 const COMPONENT = "pool-manager";
+
+/** Time between resuming a restored VM and hotplugging its devices. */
+const CLOCK_SETTLE_MS = 250;
 
 type SlotState = "idle" | "busy" | "restoring";
 
@@ -24,6 +27,12 @@ interface Slot {
 
 export interface PoolConfig extends VmConfig {
   poolSize: number;
+  /**
+   * Testing only: start from the golden snapshot already in workDir instead
+   * of booting a new template (reproduces behaviour of hours-old snapshots
+   * without waiting hours: copy one from a running pool's state dir).
+   */
+  reuseGolden?: boolean;
 }
 
 export interface PoolStatus {
@@ -61,10 +70,33 @@ export class Pool {
     log(COMPONENT, `starting pool (size=${this.config.poolSize})`);
 
     // Clean previous state
-    await rm(this.goldenDir, { recursive: true, force: true });
     for (const slot of this.slots) {
       await rm(slot.dir, { recursive: true, force: true });
     }
+    if (this.config.reuseGolden) {
+      log(COMPONENT, `reusing existing golden snapshot ${this.goldenDir} (SEED_POOL_REUSE_GOLDEN)`);
+    } else {
+      await this.makeGolden();
+    }
+
+    // Copy golden snapshot to each slot
+    for (const slot of this.slots) {
+      await this.refillSlot(slot);
+    }
+
+    this.ready = true;
+    log(COMPONENT, `pool ready (${this.config.poolSize} slots)`);
+
+    // Wake any waiters
+    for (const resolve of this.waiters) {
+      resolve();
+    }
+    this.waiters = [];
+  }
+
+  /** Boot the template VM, pause it, snapshot it to the golden directory. */
+  private async makeGolden(): Promise<void> {
+    await rm(this.goldenDir, { recursive: true, force: true });
 
     // 1. Boot template VM (no virtiofs)
     const template = new VmInstance(this.config, "template");
@@ -83,20 +115,6 @@ export class Pool {
 
     // Clean template work directory
     await rm(`${this.config.workDir}/template`, { recursive: true, force: true });
-
-    // 5. Copy golden snapshot to each slot
-    for (const slot of this.slots) {
-      await this.refillSlot(slot);
-    }
-
-    this.ready = true;
-    log(COMPONENT, `pool ready (${this.config.poolSize} slots)`);
-
-    // Wake any waiters
-    for (const resolve of this.waiters) {
-      resolve();
-    }
-    this.waiters = [];
   }
 
   /**
@@ -123,15 +141,25 @@ export class Pool {
         // 2. Restore CLH from slot's snapshot copy (VM starts paused)
         await vm.restoreFromSnapshot(slot.dir);
 
-        // 3. Hotplug vsock + virtiofs devices (not in snapshot — per-slot paths)
+        // 3. Resume first and let the guest absorb its clock jump. The
+        //    guest's monotonic clock (TSC) leaps forward by the snapshot's
+        //    age at its first timer tick after resume. Devices hotplugged
+        //    while paused raise their ACPI event right at resume; when the
+        //    leap lands inside the event's AML loop, ACPICA aborts it as a
+        //    30 s loop timeout (AE_AML_LOOP_TIMEOUT) and the guest never
+        //    sees the devices (~1% of execs on hours-old snapshots,
+        //    2026-12-13). The guest init polls every 100 ms, so a tick has
+        //    passed well within CLOCK_SETTLE_MS.
+        await vm.resume();
+        await sleep(CLOCK_SETTLE_MS);
+
+        // 4. Hotplug vsock + virtiofs devices into the running VM (not in
+        //    the snapshot: per-slot paths). Guest phase 2 mounts nixstore,
+        //    the command agent mounts the rest from request.mounts.
         await vm.addVsock();
         for (const { tag, socket } of fsSockets) {
           await vm.addFs(tag, socket);
         }
-
-        // 4. Resume VM — guest phase 2 will mount nixstore,
-        //    command agent mounts the rest from request.mounts
-        await vm.resume();
       } catch (err) {
         throw new VmUnavailableError(`VM setup failed: ${err instanceof Error ? err.message : err}`, { cause: err });
       }

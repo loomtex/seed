@@ -9,6 +9,11 @@
 // Env vars:
 //   SEED_POOL_SIZE — number of warm VM slots (default 2)
 //   SEED_POOL_PORT — HTTP API port (default 9877)
+//   SEED_POOL_DEPS_DIR, SEED_POOL_WORK_DIR — overrides for running a second
+//     pool manager by hand on a node (testing): deps symlink dir (default
+//     /app/deps) and VM state dir (default /run/seed-pool)
+//   SEED_POOL_REUSE_GOLDEN=1 — testing only: keep <work dir>/golden instead
+//     of making a new snapshot (e.g. a copy of an hours-old one)
 //
 // VM runtime deps (kernel, initramfs, CLH, virtiofsd) are resolved from
 // /app/deps/ symlinks in the image closure — no store paths in k8s YAML.
@@ -173,7 +178,7 @@ const COMPONENT = "pool-manager";
 
 /** Resolve VM runtime deps from /app/deps/ symlinks in the image closure. */
 async function loadConfig(): Promise<PoolConfig> {
-  const depsDir = "/app/deps";
+  const depsDir = process.env["SEED_POOL_DEPS_DIR"] || "/app/deps";
 
   const kernelPath = `${await realpath(`${depsDir}/kata-guest-kernel`)}/vmlinux`;
   const initramfsPath = await realpath(`${depsDir}/initramfs`);
@@ -188,7 +193,8 @@ async function loadConfig(): Promise<PoolConfig> {
     virtiofsdBinary,
     vcpus: 2,
     memory: "2G",
-    workDir: "/run/seed-pool",
+    workDir: process.env["SEED_POOL_WORK_DIR"] || "/run/seed-pool",
+    reuseGolden: process.env["SEED_POOL_REUSE_GOLDEN"] === "1",
   };
 }
 
