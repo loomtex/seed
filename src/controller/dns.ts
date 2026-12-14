@@ -17,7 +17,7 @@
 // by pdns-sync-zones — we never touch those.
 
 import * as k8s from "@kubernetes/client-node";
-import { log, stableStringify, withApiRetry, replaceCustomStatus, isNotFound, TransientApiError } from "../shared/kube.js";
+import { log, stableStringify, withApiRetry, replaceCustomStatus, isNotFound, TransientApiError, singlePass } from "../shared/kube.js";
 import { readFile } from "node:fs/promises";
 import { recordNameViolation } from "./dns-names.js";
 import type { SeedDNSRecord, SeedDNSRecordState, SeedDNSRecordStatus, SeedDomain } from "../shared/types.js";
@@ -202,8 +202,6 @@ export function startDNSReconciler(
   instanceDomain: string,
 ): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let running = false;
-  let rerun = false;
   // zone|name|type → when it was first seen as a sweep candidate.
   const pendingSweep = new Map<string, number>();
 
@@ -243,21 +241,7 @@ export function startDNSReconciler(
   }
 
   /** One pass at a time; a trigger during a pass runs one more pass after it. */
-  async function reconcile(): Promise<void> {
-    if (running) {
-      rerun = true;
-      return;
-    }
-    running = true;
-    try {
-      do {
-        rerun = false;
-        await reconcilePass();
-      } while (rerun);
-    } finally {
-      running = false;
-    }
-  }
+  const reconcile = singlePass(reconcilePass);
 
   async function reconcilePass(): Promise<void> {
     try {

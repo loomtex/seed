@@ -92,9 +92,21 @@ canary").
     succeed for the internet and the cluster DNS. Don't probe from a Kata
     pod's netns (tc redirects replies into the VM; everything looks
     blocked). Delete the namespace after.
+- **apiserver 429s** (status-write retries): `infra/helpers/apf-429.sh`
+  makes the apiserver reject the controller's SeedDNSRecord / SeedDomain
+  status writes in one namespace (the demo instance's, Cluster facts) with
+  real 429s. `up`, then `hold <ns> <secs>` on every node at once (detached),
+  then make a status stale as admin
+  (`kubectl patch sdr <name> -n <ns> --subresource=status --type=merge -p
+  '{"status":{"message":"429 test"}}'`, or a SeedDomain's `lastSyncedAt`
+  back a day to make it due); `down` after. APF sends `Retry-After` ~32 s
+  under that load, so a DNS pass (30 s budget) aborts (`status update
+  failed ..., retrying the pass in 30s`) and a later pass rewrites, while a
+  SeedDomain write (120 s budget) logs `[kube] ... retrying in 32s` and
+  lands. Check `kubectl get sdr -A` all Synced afterwards.
 - **Behaviour that needs a trigger you can't cause** (a registrar call due
-  hours later, a 429 burst): say so in the report and what log line will
-  show it working.
+  hours later): say so in the report and what log line will show it
+  working.
 
 ### canary-verified → merged (approval gate)
 

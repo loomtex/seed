@@ -173,4 +173,4 @@ below with a host.
   nixos-anywhere, clevis/jose as needed via nix
 - `infra/helpers/`: provisioning helpers (`provision-stake`, `sops-enroll`,
   `clevis-bind`, `vultr`) and verification harnesses (`age-compat-matrix.sh`,
-  `sops-tpm-check.sh`, `pool/`)
+  `sops-tpm-check.sh`, `apf-429.sh`, `pool/`)

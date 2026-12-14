@@ -17,7 +17,7 @@
 // registrar or pdns bug can't turn into a tight API loop.
 
 import * as k8s from "@kubernetes/client-node";
-import { log, recordEvent, withApiRetry, replaceCustomStatus } from "../shared/kube.js";
+import { log, recordEvent, withApiRetry, replaceCustomStatus, singlePass } from "../shared/kube.js";
 import type { SeedDomain, SeedDomainStatus } from "../shared/types.js";
 import { NameSiloError,
   checkAvailability,
@@ -408,7 +408,15 @@ export function startDomainController(
     });
   }
 
-  async function reconcile(): Promise<void> {
+  /**
+   * One pass at a time; a trigger during a pass runs one more pass after it.
+   * Without this the informer and the 60 s timer start overlapping passes
+   * that each make the same registrar calls and status writes, and during
+   * an apiserver 429 burst (writes waiting on Retry-After) they pile up.
+   */
+  const reconcile = singlePass(reconcilePass);
+
+  async function reconcilePass(): Promise<void> {
     try {
       const result = await withApiRetry("list SeedDomains", () => custom.listClusterCustomObject({
         group: CRD_GROUP,

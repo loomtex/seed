@@ -168,6 +168,42 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Wrap a reconcile pass so only one runs at a time. A call while a pass is
+ * running doesn't start a second one; it makes exactly one more pass run
+ * after the current one (however many calls arrived), so nothing that
+ * changed mid-pass is missed. The returned promise settles when the pass the
+ * call started (or the one it queued) is done; callers usually don't wait.
+ * A pass that throws doesn't stop the queued rerun.
+ */
+export function singlePass(pass: () => Promise<void>): () => Promise<void> {
+  let running: Promise<void> | null = null;
+  let rerun = false;
+  return () => {
+    if (running) {
+      rerun = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        do {
+          rerun = false;
+          try {
+            await pass();
+          } catch (err) {
+            // passes catch their own errors; this is a backstop so a bug
+            // can't become an unhandled rejection or drop the queued rerun
+            log("kube", `reconcile pass threw: ${err}`);
+          }
+        } while (rerun);
+      } finally {
+        running = null;
+      }
+    })();
+    return running;
+  };
+}
+
 /** HTTP status from a k8s client error, or undefined (network error, bug, etc.). */
 export function apiErrorCode(err: unknown): number | undefined {
   const code = (err as { code?: unknown } | null)?.code;

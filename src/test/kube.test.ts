@@ -2,7 +2,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, waitFor, retryAfterMs, withApiRetry, TransientApiError } from "../shared/kube.js";
+import { deriveNamespace, deriveNamespaceFromIdentity, computeGeneration, waitFor, retryAfterMs, withApiRetry, TransientApiError, singlePass } from "../shared/kube.js";
 import { ipnsCidFromSshPubkey } from "../shared/identity.js";
 
 describe("deriveNamespace", () => {
@@ -229,5 +229,67 @@ describe("withApiRetry", () => {
     let n = 0;
     await assert.rejects(withApiRetry("test", async () => { n++; throw { code: 422 }; }), (e: { code?: number }) => e.code === 422);
     assert.equal(n, 1);
+  });
+});
+
+describe("singlePass", () => {
+  /** A pass that blocks until released, recording when passes start and end. */
+  function gatedPass() {
+    const events: string[] = [];
+    const gates: Array<() => void> = [];
+    let n = 0;
+    const pass = async () => {
+      const id = ++n;
+      events.push(`start ${id}`);
+      await new Promise<void>((resolve) => gates.push(resolve));
+      events.push(`end ${id}`);
+    };
+    const release = async () => {
+      // let the pass reach its gate, then open the oldest one
+      for (let i = 0; i < 5 && gates.length === 0; i++) await new Promise((r) => setImmediate(r));
+      gates.shift()?.();
+      await new Promise((r) => setImmediate(r));
+    };
+    return { pass, events, release };
+  }
+
+  it("never runs two passes at once; calls during a pass coalesce into one rerun", async () => {
+    const { pass, events, release } = gatedPass();
+    const run = singlePass(pass);
+    const first = run();
+    run(); run(); run(); // three triggers mid-pass
+    await release();     // pass 1 ends, the one queued rerun starts
+    assert.deepEqual(events, ["start 1", "end 1", "start 2"]);
+    await release();
+    await first;
+    assert.deepEqual(events, ["start 1", "end 1", "start 2", "end 2"]);
+  });
+
+  it("runs a fresh pass for a call after the previous one finished", async () => {
+    const { pass, events, release } = gatedPass();
+    const run = singlePass(pass);
+    const a = run(); await release(); await a;
+    const b = run(); await release(); await b;
+    assert.deepEqual(events, ["start 1", "end 1", "start 2", "end 2"]);
+  });
+
+  it("a pass that throws doesn't drop the queued rerun or leave it stuck", async () => {
+    let n = 0;
+    let release!: () => void;
+    const run = singlePass(async () => {
+      n++;
+      if (n === 1) {
+        await new Promise<void>((r) => { release = r; });
+        throw new Error("boom");
+      }
+    });
+    const p = run();
+    await new Promise((r) => setImmediate(r));
+    run();               // queued during pass 1
+    release();
+    await p;             // settles (doesn't reject) after the rerun
+    assert.equal(n, 2);
+    await run();         // not stuck in "running"
+    assert.equal(n, 3);
   });
 });

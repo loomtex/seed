@@ -66,6 +66,7 @@ infra/
 │   ├── sops-enroll.sh     # SSH→age key enrollment
 │   ├── clevis-bind.sh     # Clevis JWE creation
 │   ├── age-compat-matrix.sh, sops-tpm-check.sh  # crypto toolchain verification (scratch TPM)
+│   ├── apf-429.sh         # real apiserver 429s for the controller's status writes in one namespace (retry tests)
 │   └── pool/              # pool-manager test harnesses (hand-run manager, load, aged snapshots)
 ├── installer/             # iPXE netboot image
 │   └── installer.nix
