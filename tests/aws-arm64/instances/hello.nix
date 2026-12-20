@@ -40,8 +40,8 @@
         echo "sys-class-tpm: $(ls /sys/class/tpm 2>&1)"
         echo "acpi-tpm-devices: $(ls /sys/bus/acpi/devices 2>/dev/null | grep -E 'MSFT0101|PNP0C31' || echo none)"
         echo "firmware: $(ls /sys/firmware 2>&1 | tr '\n' ' ')"
-        echo "--- dmesg (tpm|acpi|crb)"
-        dmesg 2>&1 | grep -iE 'tpm|crb|acpi' | head -40
+        echo "--- dmesg (tpm|crb)"
+        dmesg 2>&1 | grep -iE 'tpm|crb|MSFT0101' | grep -v 'ACPI: TPM2 0x' | head -40
       } > /run/hello/index.html
     '';
   };
