@@ -73,6 +73,17 @@ All must hold (from any node):
 - no pod outside Running/Completed: `kubectl get pods -A --no-headers | grep -vE 'Running|Completed'`
 - `sudo /run/current-system/sw/bin/ceph health` = `HEALTH_OK`
 - Lease free (`spec.holderIdentity` empty or Lease absent)
+- nothing but k3s' own files in each server's auto-deploy dir:
+  `ssh -n <node> 'sudo ls /var/lib/rancher/k3s/server/manifests/'` shows only
+  `ccm coredns local-storage rolebindings runtimes` (`.yaml`). Seed applies
+  its manifests with `seed-k8s-apply` (`seed.k8s.services`); a leftover
+  `seed-*.yaml` from the old auto-deploy era is re-applied by k3s every time
+  it starts, so the first switch that restarts k3s *reverts* what
+  seed-k8s-apply just applied (2026-12-20: v0.15.3 `seed-metallb.yaml` links
+  on two nodes undid the MetalLB 0.16.2 apply, leaving a hybrid DaemonSet
+  whose speaker crash-looped). Delete leftovers before the canary: removing
+  a file there never deletes its resources (k3s only deletes for addons in
+  `--disable`).
 - nothing in use that the change removes (see "Change types"; for
   Kubernetes: `kubectl get --raw /metrics | grep ^apiserver_requested_deprecated_apis`
   lists deprecated APIs clients are still calling, with `removed_release`)
