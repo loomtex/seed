@@ -15,8 +15,13 @@
 
   outputs = { self, nixpkgs, nix-snapshotter, sops-nix, ... }:
   let
-    system = "x86_64-linux";
-    pkgs = import nixpkgs {
+    # Node and instance platforms. x86_64 runs atl1; aarch64 (Neoverse N1:
+    # Graviton 2, Ampere Altra) is being brought up. Outputs that only make
+    # sense on the production cluster (seeds, VM tests, netboot installer)
+    # stay x86_64-only.
+    systems = [ "x86_64-linux" "aarch64-linux" ];
+    forAllSystems = nixpkgs.lib.genAttrs systems;
+    pkgsFor = system: import nixpkgs {
       inherit system;
       overlays = [
         nix-snapshotter.overlays.default
@@ -24,9 +29,14 @@
       ];
     };
 
+    system = "x86_64-linux";
+    pkgs = pkgsFor system;
+
     mkInstance = import ./lib/mkInstance.nix { inherit nixpkgs; seed = self; };
-    mkImage = import ./lib/mkImage.nix { inherit pkgs; };
-    mkSeed = import ./lib/mkSeed.nix { inherit mkInstance mkImage; };
+    # The image is built with the instance's own platform's pkgs.
+    mkImageFor = system: import ./lib/mkImage.nix { pkgs = pkgsFor system; };
+    mkImage = mkImageFor system;
+    mkSeed = import ./lib/mkSeed.nix { inherit mkInstance mkImageFor; };
   in {
     # Overlay: patch kata-runtime for nix-snapshotter + CLH paths + TPM kernel
     overlays.default = final: prev: {
@@ -35,7 +45,13 @@
       # the guest vmlinux from the same config with TPM options enabled.
       # Version and config number follow the kata release (versions.yaml,
       # tools/packaging/kernel/kata_config_version).
-      kata-guest-kernel-tpm = final.stdenv.mkDerivation {
+      kata-guest-kernel-tpm = let
+        # CLH direct-boots an ELF vmlinux on x86_64 and the raw Image on
+        # aarch64; kata ships either under the name vmlinux.
+        arm = final.stdenv.hostPlatform.isAarch64;
+        kernelTarget = if arm then "Image" else "vmlinux";
+        kernelImage = if arm then "arch/arm64/boot/Image" else "vmlinux";
+      in final.stdenv.mkDerivation {
         pname = "kata-guest-kernel-tpm";
         version = "6.18.35";
 
@@ -88,14 +104,14 @@
 
         buildPhase = ''
           runHook preBuild
-          make -j$NIX_BUILD_CORES vmlinux
+          make -j$NIX_BUILD_CORES ${kernelTarget}
           runHook postBuild
         '';
 
         installPhase = ''
           runHook preInstall
           mkdir -p $out
-          cp vmlinux $out/vmlinux
+          cp ${kernelImage} $out/vmlinux
           runHook postInstall
         '';
 
@@ -291,12 +307,9 @@
       modules = [ ./infra/installer/installer.nix ];
     };
 
-    apps.${system} = {
-      vm = {
-        type = "app";
-        program = "${self.nixosConfigurations.vm.config.system.build.vm}/bin/run-nixos-vm";
-      };
-
+    apps = forAllSystems (system: let
+      pkgs = pkgsFor system;
+    in {
       # silo CLI — git-native issue tracker
       silo = {
         type = "app";
@@ -373,7 +386,12 @@
           ssh seed.loom.farm plant "$FLAKE_URI" "$INVITE_CODE" "$SIG"
         '');
       };
-    };
+    } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+      vm = {
+        type = "app";
+        program = "${self.nixosConfigurations.vm.config.system.build.vm}/bin/run-nixos-vm";
+      };
+    });
 
     # Dogfooding: seed's own instances
     # Namespace grandparented from URI-based derivation (github:loomtex/seed)
@@ -390,7 +408,8 @@
     };
 
     # Controller + host agent TypeScript packages
-    packages.${system} = let
+    packages = forAllSystems (system: let
+      pkgs = pkgsFor system;
       # Build TypeScript controller and host agent
       seedController = pkgs.buildNpmPackage {
         pname = "seed-controller";
@@ -721,18 +740,6 @@ INITEOF
         find . | cpio -o -H newc | gzip > $out
       '';
 
-      # Netboot artifacts for iPXE-based bare metal provisioning
-      netboot = let
-        installerBuild = self.nixosConfigurations.installer.config.system.build;
-      in pkgs.symlinkJoin {
-        name = "seed-netboot";
-        paths = [
-          installerBuild.netbootRamdisk
-          installerBuild.kernel
-          installerBuild.netbootIpxeScript
-        ];
-      };
-
       # Pool manager: maintains warm CLH VM pool for sandboxed nix eval/build
       poolManagerImage = pkgs.nix-snapshotter.buildImage {
         name = "seed-pool-manager";
@@ -752,7 +759,19 @@ INITEOF
         '';
         config.entrypoint = [ "${pkgs.nodejs_22}/bin/node" "/app/pool-manager.mjs" ];
       };
-    };
+    } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+      # Netboot artifacts for iPXE-based bare metal provisioning
+      netboot = let
+        installerBuild = self.nixosConfigurations.installer.config.system.build;
+      in pkgs.symlinkJoin {
+        name = "seed-netboot";
+        paths = [
+          installerBuild.netbootRamdisk
+          installerBuild.kernel
+          installerBuild.netbootIpxeScript
+        ];
+      };
+    });
 
     # Platform services — domain registration, etc.
     combine = {
@@ -835,8 +854,10 @@ INITEOF
       };
     };
 
-    devShells.${system}.tui = pkgs.mkShell {
-      buildInputs = with pkgs; [ go gopls ];
-    };
+    devShells = forAllSystems (system: {
+      tui = (pkgsFor system).mkShell {
+        buildInputs = with (pkgsFor system); [ go gopls ];
+      };
+    });
   };
 }
