@@ -4,10 +4,17 @@ let
   sp = seed.packages.aarch64-linux;
   # Instance flake in the store; its seed input is this seed source, so the
   # builder pods need no network access to seed itself.
-  instances = pkgs.runCommand "seed-arm-test-instances" {} ''
+  # No inputs (so no flake.lock, which couldn't be written in the store):
+  # flake.nix fetches seed with builtins.getFlake, locked by its NAR hash.
+  instances = pkgs.runCommand "seed-arm-test-instances" {
+    nativeBuildInputs = [ pkgs.nix ];
+  } ''
     mkdir $out
     cp ${./instances}/*.nix $out/
-    substitute ${./instances/flake.nix.in} $out/flake.nix --subst-var-by seed ${seed}
+    src=$(realpath ${seed})
+    substitute ${./instances/flake.nix.in} $out/flake.nix \
+      --subst-var-by seed "$src" \
+      --subst-var-by narHash "sha256:$(nix-hash --type sha256 "$src")"
   '';
 in {
   imports = [

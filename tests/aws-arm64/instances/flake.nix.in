@@ -1,9 +1,11 @@
 {
   description = "Seed arm64 test instances";
 
-  inputs.seed.url = "path:@seed@";
-
-  outputs = { seed, ... }: {
+  # seed comes from the store, pinned by NAR hash; no inputs means no
+  # flake.lock to write (the flake itself lives in the read-only store).
+  outputs = { self }: let
+    seed = builtins.getFlake "path:@seed@?narHash=@narHash@";
+  in {
     seeds.hello = seed.lib.mkSeed {
       name = "hello";
       system = "aarch64-linux";
