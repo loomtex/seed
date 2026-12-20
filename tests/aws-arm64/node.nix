@@ -57,7 +57,7 @@ in {
   networking.dhcpcd.denyInterfaces = [ "flannel*" "veth*" "cni*" "tap*" "kube*" ];
 
   networking.firewall = {
-    allowedTCPPorts = [ 22 ] ++ lib.optionals isServer [ 2049 ];
+    allowedTCPPorts = [ 22 10250 ] ++ lib.optionals isServer [ 6443 2049 ];
     # The SG already limits who can reach the nodes; flannel/etcd/kubelet
     # ports are opened by the seed module.
   };

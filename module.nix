@@ -249,24 +249,32 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    # BGP peers with the upstream router, which may only be reachable
-    # publicly, so it isn't limited to the cluster interface.
-    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.role == "server") [
-      179   # BGP (MetalLB speaker ↔ upstream router)
+    # k3s cluster communication ports. Without a cluster interface they go in
+    # the global lists: networking.firewall.interfaces.default *is* the global
+    # set (allInterfaces = { default = <global>; } // interfaces), so defining
+    # it would replace every globally opened port, sshd's 22 included.
+    networking.firewall = let
+      clusterPorts = {
+        allowedTCPPorts = lib.optionals (cfg.role == "server") [
+          2379  # etcd client
+          2380  # etcd peer
+          7946  # MetalLB memberlist (speaker gossip)
+        ];
+        allowedUDPPorts = [
+          7946  # MetalLB memberlist (speaker gossip)
+          8472  # flannel VXLAN (cross-node pod traffic)
+        ];
+      };
+    in lib.mkMerge [
+      # BGP peers with the upstream router, which may only be reachable
+      # publicly, so it isn't limited to the cluster interface.
+      { allowedTCPPorts = lib.optionals (cfg.role == "server") [
+          179   # BGP (MetalLB speaker ↔ upstream router)
+        ]; }
+      (if cfg.k3s.clusterInterface != null
+        then { interfaces.${cfg.k3s.clusterInterface} = clusterPorts; }
+        else clusterPorts)
     ];
-
-    # k3s cluster communication ports
-    networking.firewall.interfaces.${if cfg.k3s.clusterInterface != null then cfg.k3s.clusterInterface else "default"} = {
-      allowedTCPPorts = lib.optionals (cfg.role == "server") [
-        2379  # etcd client
-        2380  # etcd peer
-        7946  # MetalLB memberlist (speaker gossip)
-      ];
-      allowedUDPPorts = [
-        7946  # MetalLB memberlist (speaker gossip)
-        8472  # flannel VXLAN (cross-node pod traffic)
-      ];
-    };
 
     # Deploy MetalLB + RuntimeClass via kubectl apply (server only)
     seed.k8s.services.metallb = lib.mkIf (cfg.role == "server") {
