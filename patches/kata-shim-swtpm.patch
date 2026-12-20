@@ -367,10 +367,10 @@ index f10b82332..69163695e 100644
  
 diff --git a/virtcontainers/swtpm.go b/virtcontainers/swtpm.go
 new file mode 100644
-index 000000000..b02fac1dc
+index 000000000..e1ab7e7c4
 --- /dev/null
 +++ b/virtcontainers/swtpm.go
-@@ -0,0 +1,985 @@
+@@ -0,0 +1,1021 @@
 +// Copyright (c) 2026 Seed contributors
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -398,6 +398,11 @@ index 000000000..b02fac1dc
 +//     (see srkTemplate / fingerprintFromPublic for the exact bytes).
 +//  5. create: the fingerprint is written to <state-dir>/tpm-fingerprint.
 +//     verify: it must equal the seed.loom.farm/tpm-fingerprint annotation.
++//     Create mode over an existing permall resumes it only if this shim
++//     created it (a valid tpm-fingerprint matching the state): a first boot
++//     that died before the controller recorded the fingerprint. The file is
++//     rewritten so its mtime postdates the new pod and the controller
++//     records it once the pod is Ready. Anything else is refused.
 +//  6. The data channel is closed and cloud-hypervisor attaches to the same
 +//     control socket. CLH issues CMD_STOP + CMD_INIT itself, which power
 +//     cycles the TPM (swtpm sends TPM2_Shutdown(CLEAR) before stopping), so
@@ -677,6 +682,10 @@ index 000000000..b02fac1dc
 +	onQuit   atomic.Value // onQuitFunc, set by arm()
 +	stopOnce sync.Once
 +
++	// resumed: create mode found a TPM an earlier create-mode boot made
++	// but the controller never recorded (see step 5).
++	resumed bool
++
 +	// Fingerprint computed at start.
 +	Fingerprint string
 +}
@@ -735,9 +744,14 @@ index 000000000..b02fac1dc
 +
 +	permall := filepath.Join(cfg.stateDir, swtpmPermallName)
 +	_, statErr := os.Stat(permall)
++	unrecorded := ""
 +	switch {
 +	case cfg.mode == SeedTpmModeCreate && statErr == nil:
-+		return fmt.Errorf("seed tpm: create mode but %s already exists; refusing to replace an existing TPM", permall)
++		if unrecorded, err = readUnrecordedFingerprint(cfg.stateDir); err != nil {
++			return fmt.Errorf("seed tpm: create mode but %s already exists and %w; refusing to replace an existing TPM", permall, err)
++		}
++		s.resumed = true
++		s.Logger().WithField("fingerprint", unrecorded).Info("resuming unrecorded TPM created by an earlier create-mode boot")
 +	case cfg.mode == SeedTpmModeCreate && !os.IsNotExist(statErr):
 +		return fmt.Errorf("seed tpm: stat %s: %w", permall, statErr)
 +	case cfg.mode == SeedTpmModeVerify && statErr != nil:
@@ -759,10 +773,17 @@ index 000000000..b02fac1dc
 +	// 5. record / verify
 +	switch cfg.mode {
 +	case SeedTpmModeCreate:
++		if s.resumed && fp != unrecorded {
++			return fmt.Errorf("seed tpm: %s says %s but the TPM state gives %s; refusing to resume it", swtpmFingerprintName, unrecorded, fp)
++		}
 +		if err := writeFileAtomic(filepath.Join(cfg.stateDir, swtpmFingerprintName), []byte(fp), 0644); err != nil {
 +			return fmt.Errorf("seed tpm: writing fingerprint: %w", err)
 +		}
-+		s.Logger().WithField("fingerprint", fp).Info("created new TPM")
++		if s.resumed {
++			s.Logger().WithField("fingerprint", fp).Info("resumed unrecorded TPM")
++		} else {
++			s.Logger().WithField("fingerprint", fp).Info("created new TPM")
++		}
 +	case SeedTpmModeVerify:
 +		if fp != cfg.fingerprint {
 +			return fmt.Errorf("seed tpm: TPM fingerprint mismatch for %s: expected %s (annotation), got %s (state on disk)", cfg.stateDir, cfg.fingerprint, fp)
@@ -782,9 +803,24 @@ index 000000000..b02fac1dc
 +	}
 +}
 +
++// readUnrecordedFingerprint returns the fingerprint a create-mode boot wrote
++// next to an existing permall. An error means the state wasn't created by
++// the shim (host-agent era) or the file is damaged.
++func readUnrecordedFingerprint(stateDir string) (string, error) {
++	data, err := os.ReadFile(filepath.Join(stateDir, swtpmFingerprintName))
++	if err != nil {
++		return "", fmt.Errorf("its %s can't be read (%v)", swtpmFingerprintName, err)
++	}
++	if fp := string(data); isSha256Hex(fp) {
++		return fp, nil
++	}
++	return "", fmt.Errorf("its %s is not 64 lowercase hex chars", swtpmFingerprintName)
++}
++
 +func (s *swtpm) env() []string {
 +	env := []string{"SWTPM_SEED_VOLATILE_DIR=" + s.cfg.volatileDir}
-+	if s.cfg.mode == SeedTpmModeCreate {
++	// A resumed TPM already has its permall: never let swtpm manufacture one.
++	if s.cfg.mode == SeedTpmModeCreate && !s.resumed {
 +		env = append(env, "SWTPM_SEED_ALLOW_CREATE=1")
 +	}
 +	return env
@@ -1358,10 +1394,10 @@ index 000000000..b02fac1dc
 +}
 diff --git a/virtcontainers/swtpm_test.go b/virtcontainers/swtpm_test.go
 new file mode 100644
-index 000000000..c75d06cdf
+index 000000000..7a185bf15
 --- /dev/null
 +++ b/virtcontainers/swtpm_test.go
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,747 @@
 +// Copyright (c) 2026 Seed contributors
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -1729,9 +1765,37 @@ index 000000000..c75d06cdf
 +	require.NoError(t, err, "lock not released after failed verify")
 +	l.Close()
 +
-+	// create over an existing TPM is refused
++	// create over a TPM this shim created but nobody recorded (a first boot
++	// that died before the controller saw it Ready) resumes the same TPM and
++	// rewrites tpm-fingerprint, so its mtime postdates the new pod
++	fpFile := filepath.Join(e.root, "s-ns-web", "tpm-fingerprint")
++	old := time.Now().Add(-time.Hour)
++	require.NoError(t, os.Chtimes(fpFile, old, old))
 +	c2 := newSwtpm(e.cfg(SeedTpmModeCreate, "s-ns-web", ""))
-+	assert.ErrorContains(t, c2.Start(ctx), "already exists")
++	require.NoError(t, c2.Start(ctx))
++	assert.True(t, c2.resumed)
++	assert.Equal(t, fp, c2.Fingerprint)
++	assert.NotContains(t, c2.env(), "SWTPM_SEED_ALLOW_CREATE=1")
++	st, err := os.Stat(fpFile)
++	require.NoError(t, err)
++	assert.True(t, st.ModTime().After(old.Add(time.Minute)), "tpm-fingerprint not rewritten")
++	require.NoError(t, c2.Stop(ctx))
++
++	// ... but not when tpm-fingerprint disagrees with the state
++	require.NoError(t, os.WriteFile(fpFile, []byte(wrong), 0644))
++	c3 := newSwtpm(e.cfg(SeedTpmModeCreate, "s-ns-web", ""))
++	err = c3.Start(ctx)
++	assert.ErrorContains(t, err, "refusing to resume")
++	assert.False(t, pidAlive(c3.pid))
++	got, err := os.ReadFile(fpFile)
++	require.NoError(t, err)
++	assert.Equal(t, wrong, string(got), "a refused resume must not rewrite tpm-fingerprint")
++
++	// ... nor when it is damaged or missing (host-agent-era state)
++	require.NoError(t, os.WriteFile(fpFile, []byte("not-a-fingerprint\n"), 0644))
++	assert.ErrorContains(t, newSwtpm(e.cfg(SeedTpmModeCreate, "s-ns-web", "")).Start(ctx), "already exists")
++	require.NoError(t, os.Remove(fpFile))
++	assert.ErrorContains(t, newSwtpm(e.cfg(SeedTpmModeCreate, "s-ns-web", "")).Start(ctx), "already exists")
 +
 +	// a second created TPM is a different TPM
 +	o := newSwtpm(e.cfg(SeedTpmModeCreate, "s-ns-other", ""))
