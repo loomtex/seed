@@ -1,0 +1,18 @@
+{
+  description = "Seed arm64 test instances";
+
+  inputs.seed.url = "path:@seed@";
+
+  outputs = { seed, ... }: {
+    seeds.hello = seed.lib.mkSeed {
+      name = "hello";
+      system = "aarch64-linux";
+      module = ./hello.nix;
+    };
+
+    seed.ipv4 = {
+      enable = true;
+      routes.http = { port = 80; protocol = "tcp"; instance = "hello"; };
+    };
+  };
+}
