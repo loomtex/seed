@@ -194,12 +194,18 @@
         meta = old.meta // { broken = false; };
       });
 
-      # aarch64: CLH's TPM CRB device rejects 64-bit register reads, which
-      # arm64 guests use for CTRL_RSP_ADDR; tpm_crb then fails with -EIO.
-      # x86_64 keeps the stock package (its guests split the read).
+      # aarch64 vTPM fixes for CLH (x86_64 keeps the stock package):
+      # - the CRB device rejected 64-bit register reads, which arm64 guests
+      #   use for CTRL_RSP_ADDR (x86 splits them);
+      # - a 100 ms read timeout on the swtpm data socket, shorter than
+      #   software TPM2_SelfTest takes on Neoverse N1.
+      # Either one made the guest's tpm_crb fail with -EIO.
       cloud-hypervisor = if final.stdenv.hostPlatform.isAarch64
         then prev.cloud-hypervisor.overrideAttrs (old: {
-          patches = (old.patches or []) ++ [ ./patches/cloud-hypervisor-tpm-crb-64bit-read.patch ];
+          patches = (old.patches or []) ++ [
+            ./patches/cloud-hypervisor-tpm-crb-64bit-read.patch
+            ./patches/cloud-hypervisor-tpm-read-timeout.patch
+          ];
         })
         else prev.cloud-hypervisor;
 

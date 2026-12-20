@@ -1,0 +1,17 @@
+diff --git a/tpm/src/emulator.rs b/tpm/src/emulator.rs
+--- a/tpm/src/emulator.rs
++++ b/tpm/src/emulator.rs
+@@ -20,7 +20,12 @@
+ };
+ 
+ const TPM_REQ_HDR_SIZE: usize = 10;
+-const TPM_DATA_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(100);
++// Seed: swtpm does its crypto in software, and on Neoverse N1 (Graviton 2)
++// the guest's first TPM2_SelfTest after startup takes longer than 100 ms. The
++// read then timed out, the CRB reported a TPM error and the guest's tpm_crb
++// failed to probe. TPM commands may legitimately take seconds (key
++// generation); swtpm answers every command, so a long bound is safe.
++const TPM_DATA_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+ const TPM_RC_INITIALIZE: u32 = 0x100;
+ const TPM2_STARTUP_CLEAR: [u8; 12] = [
+     0x80, 0x01, // TPM_ST_NO_SESSIONS
