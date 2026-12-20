@@ -10,7 +10,11 @@ let
     substitute ${./instances/flake.nix.in} $out/flake.nix --subst-var-by seed ${seed}
   '';
 in {
-  imports = [ seed.nixosModules.controller ];
+  imports = [
+    seed.nixosModules.controller
+    # The controller's TLS Certificate needs cert-manager (as on atl1)
+    "${seed}/infra/profiles/seed-cert-manager.nix"
+  ];
 
   seed.controller = {
     enable = true;

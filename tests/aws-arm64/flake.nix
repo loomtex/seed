@@ -12,7 +12,7 @@
     net = import ./net.nix;
     mk = modules: lib.nixosSystem {
       inherit system;
-      specialArgs = { inherit seed net; };
+      specialArgs = { inherit seed net; seedFlake = seed; };
       modules = [ ./common.nix ] ++ modules;
     };
   in {
