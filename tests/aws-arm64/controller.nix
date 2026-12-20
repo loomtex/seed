@@ -14,7 +14,7 @@ let
     src=$(realpath ${seed})
     substitute ${./instances/flake.nix.in} $out/flake.nix \
       --subst-var-by seed "$src" \
-      --subst-var-by narHash "sha256:$(nix-hash --type sha256 "$src")"
+      --subst-var-by narHash "$(nix-hash --type sha256 --sri "$src" | sed 's/+/%2B/g; s,/,%2F,g; s/=/%3D/g')"
   '';
 in {
   imports = [
