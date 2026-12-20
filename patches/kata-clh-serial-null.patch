@@ -1,0 +1,26 @@
+diff --git a/virtcontainers/clh.go b/virtcontainers/clh.go
+--- a/virtcontainers/clh.go
++++ b/virtcontainers/clh.go
+@@ -727,7 +727,13 @@
+ 		if clh.config.Debug {
+ 			clh.vmconfig.Serial = chclient.NewConsoleConfig(cctTTY)
+ 		} else {
+-			clh.vmconfig.Serial = chclient.NewConsoleConfig(cctOFF)
++			// Seed: a serial device that discards output, not none. On
++			// aarch64 Cloud Hypervisor publishes an ACPI SPCR table even with
++			// the serial port off (pointing at a fake device), and a guest
++			// booted with acpi=force (needed for the vTPM) takes it as its
++			// console and stalls writing to a UART that isn't there; the
++			// kata agent then never comes up.
++			clh.vmconfig.Serial = chclient.NewConsoleConfig(cctNULL)
+ 		}
+ 
+ 		clh.vmconfig.Console = chclient.NewConsoleConfig(cctOFF)
+@@ -1908,6 +1914,7 @@
+ const (
+ 	cctOFF string = "Off"
+ 	cctTTY string = "Tty"
++	cctNULL string = "Null"
+ )
+ 
+ const (

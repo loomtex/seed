@@ -216,8 +216,13 @@
         # 5. Never request nested virtualization from CLH (v55 refuses to
         #    boot on hosts without it, e.g. Neoverse N1). aarch64-only for
         #    now so x86_64 kata stays unchanged on atl1.
-        ++ final.lib.optional final.stdenv.hostPlatform.isAarch64
-          ./patches/kata-clh-no-nested.patch;
+        # 6. Serial port in Null (not Off) mode outside debug: on aarch64 CLH
+        #    still publishes an SPCR table, and an acpi=force guest stalls
+        #    writing to the missing UART.
+        ++ final.lib.optionals final.stdenv.hostPlatform.isAarch64 [
+          ./patches/kata-clh-no-nested.patch
+          ./patches/kata-clh-serial-null.patch
+        ];
 
         # Fix CLH paths, use TPM-enabled guest kernel, point the shim at
         # the seed:// swtpm build. swtpm_expected_fsid is cluster-specific
