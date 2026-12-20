@@ -212,7 +212,12 @@
           ./patches/kata-multi-mount-rootfs.patch
           ./patches/kata-tpm-socket.patch
           ./patches/kata-shim-swtpm.patch
-        ];
+        ]
+        # 5. Never request nested virtualization from CLH (v55 refuses to
+        #    boot on hosts without it, e.g. Neoverse N1). aarch64-only for
+        #    now so x86_64 kata stays unchanged on atl1.
+        ++ final.lib.optional final.stdenv.hostPlatform.isAarch64
+          ./patches/kata-clh-no-nested.patch;
 
         # Fix CLH paths, use TPM-enabled guest kernel, point the shim at
         # the seed:// swtpm build. swtpm_expected_fsid is cluster-specific
