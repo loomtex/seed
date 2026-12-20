@@ -8,7 +8,6 @@
   in {
     seeds.hello = seed.lib.mkSeed {
       name = "hello";
-      system = "aarch64-linux";
       module = ./hello.nix;
     };
 

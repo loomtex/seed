@@ -16,7 +16,7 @@ const BUILDER_TIMEOUT_MS = 600_000; // 10 minutes
 export async function runBuilders(
   clients: KubeClients,
   flakePath: string,
-  instanceNames: string[],
+  instances: Map<string, string>, // name → attribute path (seeds.<name>[.systems.<system>])
   namespace: string,
   builderImage: string,
   generation: string,
@@ -29,13 +29,14 @@ export async function runBuilders(
   await cleanupBuilderResources(clients, namespace);
 
   // Create Jobs for all instances
-  for (const name of instanceNames) {
+  for (const [name, attr] of instances) {
     const jobName = `seed-build-${name}-${generation.slice(0, 8)}`;
     const refreshFlag = useRefresh ? "--refresh" : "";
 
     const job = createBuilderJob(
       jobName,
       name,
+      attr,
       namespace,
       builderImage,
       flakePath,
@@ -110,6 +111,7 @@ export async function runBuilders(
 function createBuilderJob(
   jobName: string,
   instanceName: string,
+  instanceAttr: string,
   namespace: string,
   builderImage: string,
   flakePath: string,
@@ -121,11 +123,11 @@ function createBuilderJob(
 set -euo pipefail
 
 echo "[builder] building ${instanceName}..."
-image_path=$(nix build "${flakePath}#seeds.${instanceName}.image" --no-link --print-out-paths ${refreshFlag} 2>&1 | tail -1)
+image_path=$(nix build "${flakePath}#${instanceAttr}.image" --no-link --print-out-paths ${refreshFlag} 2>&1 | tail -1)
 echo "[builder] image: $image_path"
 
 echo "[builder] evaluating metadata..."
-meta=$(nix eval "${flakePath}#seeds.${instanceName}.meta" --json ${refreshFlag})
+meta=$(nix eval "${flakePath}#${instanceAttr}.meta" --json ${refreshFlag})
 echo "[builder] meta: $meta"
 
 # Write results to ConfigMap

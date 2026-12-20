@@ -156,7 +156,7 @@ async function poolFlakeEval(
 export async function runViaPoolManager(
   poolUrl: string,
   flakePath: string,
-  instanceNames: string[],
+  instances: Map<string, string>, // name → attribute path (seeds.<name>[.systems.<system>])
   useRefresh: boolean,
 ): Promise<Map<string, BuildResult>> {
   // Pre-fetch flake and resolve all inputs to store paths
@@ -167,14 +167,14 @@ export async function runViaPoolManager(
   // natural concurrency limit for eval. Builds go to nix-daemon which
   // handles its own scheduling.
   const entries = await Promise.all(
-    instanceNames.map(async (name): Promise<[string, BuildResult]> => {
+    [...instances].map(async ([name, attr]): Promise<[string, BuildResult]> => {
       // Eval metadata in pool VM (sandboxed)
       log("pool-client", `evaluating metadata...`, name);
       const metaJson = await poolFlakeEval(
         poolUrl,
         sourcePath,
         inputs,
-        `seeds.${name}.meta`,
+        `${attr}.meta`,
         [],
       );
       const meta = JSON.parse(metaJson) as SeedMeta;
@@ -183,7 +183,7 @@ export async function runViaPoolManager(
       log("pool-client", `building image...`, name);
       const buildArgs = [
         "build",
-        `${flakePath}#seeds.${name}.image`,
+        `${flakePath}#${attr}.image`,
         "--no-link",
         "--print-out-paths",
       ];

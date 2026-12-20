@@ -36,7 +36,7 @@
     # The image is built with the instance's own platform's pkgs.
     mkImageFor = system: import ./lib/mkImage.nix { pkgs = pkgsFor system; };
     mkImage = mkImageFor system;
-    mkSeed = import ./lib/mkSeed.nix { inherit mkInstance mkImageFor; };
+    mkSeed = import ./lib/mkSeed.nix { inherit mkInstance mkImageFor systems; };
   in {
     # Overlay: patch kata-runtime for nix-snapshotter + CLH paths + TPM kernel
     overlays.default = final: prev: {

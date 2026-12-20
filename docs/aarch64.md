@@ -88,23 +88,15 @@ kata's arm64 confidential-computing probe asks KVM for capability 240 as an earl
 
 ## Instance architecture
 
-**How the test ran guests:** the test flake set the system explicitly:
+**How the test ran guests:** the test flake pinned the system with `mkSeed { system = "aarch64-linux"; ... }`. `mkInstance` defaulted it to `x86_64-linux` and passed it to `nixosSystem`, so every derivation of an instance was for that one system, with no system level in `seeds.<name>`. An arm cluster's builder can't build x86 derivations (no emulation, no x86 builder), so a flake without the pin would have failed there. Builds always happen on the cluster; what mattered was which system the flake asked Nix for.
 
-```nix
-seeds.hello = seed.lib.mkSeed { name = "hello"; system = "aarch64-linux"; module = ./hello.nix; };
-```
+**Now:** a seed cluster runs a single architecture (heterogeneous clusters aren't supported), and tenants don't choose one.
 
-`mkInstance` defaults `system` to `"x86_64-linux"`, and `seed.meta.system` carries it to the controller's eval. The controller never reads it: every node was arm64, so the builder Job and the pod could only land on arm64. A tenant flake that omits `system` would have failed to build there, since there's no x86 builder and no binfmt.
-
-**Recommendation:** treat the architecture like `packages.<system>`, as a property of the closure the tenant chose, and make the controller enforce it rather than guess:
-
-1. Keep `system` on `mkSeed`, with the x86_64 default, so existing flakes keep working.
-2. Have the controller pin both the builder Job and the instance pod with `nodeSelector: kubernetes.io/arch` (amd64/arm64) derived from `meta.system`. That pin is what makes a mixed cluster safe.
-3. If no Ready node of that architecture exists, report it, e.g. an event or flake status saying "no arm64 nodes". Don't leave a Job Pending or a pod in ImagePullBackOff.
-
-The alternative is for tenants to export `seeds.<system>.<name>` and let the controller pick its own architecture. That doubles every eval and build for a choice the tenant should make once. Builds can't detect the cluster either: flake evaluation is pure, so there's no `currentSystem`.
-
-The selector changes every Deployment's pod template, so turning it on rolls each instance once. That's best done with a planned deploy.
+- `mkSeed` exports `seeds.<name>.systems.<system>` for every system seed supports (`x86_64-linux`, `aarch64-linux`). Nix is lazy, so only the variant that gets built is evaluated.
+- The controller runs on a cluster node, so its own architecture is the cluster's. It builds `seeds.<name>.systems.<cluster system>.image` and reads `.meta` from the same variant. The same flake therefore deploys unchanged to an x86 or an arm cluster.
+- A tenant can still pin an instance with `system`; `systems` then holds only that one. A pinned instance for the other architecture is rejected before any builder starts, with a message saying to drop the pin.
+- The top-level attributes (`seeds.<name>.image` etc.) are the x86_64 (or pinned) variant, so `nix build .#seeds.web.image` keeps working and the x86 derivations are unchanged.
+- Flakes locked to a seed lib from before `systems` are built from their top level, as before. On an arm cluster they fail the post-build `meta.system` check with a message to update the flake's seed input.
 
 ## Re-running the test
 

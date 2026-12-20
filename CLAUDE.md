@@ -166,6 +166,10 @@ Implemented in `instance.nix`, these options live in a separate NixOS evaluation
 
 `seed.meta` denormalizes all options into a flat structure the controller reads via `nix eval --json`. It includes `resources` (vcpus/memory from size tier), and the expose/storage/connect maps.
 
+### Architecture
+
+A cluster runs a single architecture (its controller's). `seed.lib.mkSeed` exports `seeds.<name>.systems.<system>` (x86_64-linux, aarch64-linux, lazily) and the controller builds the variant for its own system, so tenant flakes never name an architecture. mkSeed's `system` pins one (`systems` then has only it; another-arch pin → reconcile error). The top level stays the x86_64 (or pinned) variant. `src/controller/system.ts`; arm64 details in `docs/aarch64.md`.
+
 ### Instance image bridge (`lib/mkImage.nix`)
 
 Wraps `pkgs.nix-snapshotter.buildImage` to produce an OCI image from a `mkInstance` result:

@@ -26,6 +26,7 @@ import { startDomainController } from "./domains.js";
 import { initAcme, updateAcmeNamespaces, updateAcmeValidZones } from "./acme.js";
 import { initEst, updateEstNamespaces } from "./est.js";
 import { loadShimTpmContext, startTpmFlipController } from "./tpm.js";
+import { clusterSystem, INSTANCE_SYSTEMS_APPLY, planInstanceSystems, systemMismatches } from "./system.js";
 import { shimTpmModeFor, type ShimTpmRenderContext } from "../shared/tpm.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -72,22 +73,22 @@ function loadConfig(): ControllerConfig {
 
 // --- Nix helpers ---
 
-/** List instance names from the flake. */
+/** Instance name → the systems it has variants for (null: built from its top level). */
 async function listInstances(
   flakePath: string,
   refresh: boolean,
-): Promise<string[]> {
+): Promise<Record<string, string[] | null>> {
   const args = [
     "eval",
     `${flakePath}#seeds`,
     "--apply",
-    "builtins.attrNames",
+    INSTANCE_SYSTEMS_APPLY,
     "--json",
   ];
   if (refresh) args.push("--refresh");
 
   const { stdout } = await execFileAsync("nix", args, { timeout: 120_000 });
-  return JSON.parse(stdout) as string[];
+  return JSON.parse(stdout) as Record<string, string[] | null>;
 }
 
 /** Evaluate a nix expression to JSON. */
@@ -1665,7 +1666,12 @@ async function main(): Promise<void> {
 
     try {
       // List instances from flake
-      const instanceNames = await listInstances(flakePath, useRefresh);
+      // and pick each one's variant for this cluster's system
+      const system = clusterSystem();
+      const plan = planInstanceSystems(await listInstances(flakePath, useRefresh), system);
+      if (plan.errors.length > 0) throw new Error(plan.errors.join("; "));
+      const instanceAttrs = plan.attrPaths;
+      const instanceNames = [...instanceAttrs.keys()];
 
       // Mark all instances as pending build
       for (const name of instanceNames) {
@@ -1682,7 +1688,7 @@ async function main(): Promise<void> {
         buildResults = await runViaPoolManager(
           config.poolManagerUrl,
           flakePath,
-          instanceNames,
+          instanceAttrs,
           useRefresh,
         );
       } else if (config.builderImage) {
@@ -1691,7 +1697,7 @@ async function main(): Promise<void> {
         buildResults = await runBuilders(
           clients,
           flakePath,
-          instanceNames,
+          instanceAttrs,
           namespace,
           config.builderImage,
           currentGen || "initial",
@@ -1700,17 +1706,17 @@ async function main(): Promise<void> {
       } else {
         // Direct nix build (when running on host with nix access)
         buildResults = new Map();
-        for (const name of instanceNames) {
+        for (const [name, attr] of instanceAttrs) {
           rStatus.instances[name] = { phase: "building", error: "" };
           updateReconcileStatus(namespace, rStatus);
           log("controller", `building image...`, name);
           const imagePath = await nixBuild(
-            `${flakePath}#seeds.${name}.image`,
+            `${flakePath}#${attr}.image`,
             useRefresh,
           );
           log("controller", `evaluating metadata...`, name);
           const meta = await nixEvalJson(
-            `${flakePath}#seeds.${name}.meta`,
+            `${flakePath}#${attr}.meta`,
             useRefresh,
           ) as BuildResult["meta"];
           buildResults.set(name, { imagePath, meta });
@@ -1720,6 +1726,12 @@ async function main(): Promise<void> {
       // Cache builder logs before they get cleaned up
       rStatus.buildLog = await captureBuilderLogs(clients, namespace);
       updateReconcileStatus(namespace, rStatus);
+
+      // Validate: instances built from their top level (older seed libs)
+      // could be for another system
+      const wrongMeta = systemMismatches(
+        Object.fromEntries([...buildResults].map(([name, r]) => [name, r.meta.system])), system);
+      if (wrongMeta.length > 0) throw new Error(wrongMeta.join("; "));
 
       // Validate: reject instances whose metadata claims a different namespace
       for (const [name, result] of buildResults) {
