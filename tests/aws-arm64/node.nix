@@ -45,10 +45,16 @@ in {
     after = [ "var-lib-seed\\x2dcontroller-tpm.mount" ];
   };
 
-  # Agent join address, read by the module's node-config writer
+  # Agent join address, read by the module's node-config writer (nodeIp set)
   systemd.tmpfiles.rules = lib.optionals (!isServer) [
     "f+ /persist/seed/server-addr 0644 root root - https://${net.nodes.arm-1}:6443"
   ];
+
+  # dhcpcd manages every interface by default, including flannel, CNI veths
+  # and Kata taps; it then rewrites routes and the node drops off the network
+  # (atl1 has the same guard in infra/profiles/seed-vpc.nix). Only the ENA NIC.
+  networking.dhcpcd.allowInterfaces = [ "enp*" "ens*" "eth*" ];
+  networking.dhcpcd.denyInterfaces = [ "flannel*" "veth*" "cni*" "tap*" "kube*" ];
 
   networking.firewall = {
     allowedTCPPorts = [ 22 ] ++ lib.optionals isServer [ 2049 ];
