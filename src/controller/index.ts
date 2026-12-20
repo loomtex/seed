@@ -319,7 +319,12 @@ export function renderDesiredState(
       pvcs.push(generatePVC(name, key, entry.size, generation, namespace));
     }
 
-    const ingressService = generateIngressService(name, generation, namespace, meta);
+    // The ingress Service is IPv6 from the MetalLB pool: without an IPv6
+    // block the cluster may not even have the family, and applying it fails
+    // the whole reconcile (so nothing after it, e.g. TPM flips, happens).
+    const ingressService = process.env["SEED_IPV6_BLOCK"]
+      ? generateIngressService(name, generation, namespace, meta)
+      : null;
 
     const dnsRecords = generateInstanceDNSRecords(
       name,
