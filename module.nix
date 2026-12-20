@@ -37,7 +37,13 @@ let
       to = if cfg.tpm.expectedFsid == null then ''#swtpm_expected_fsid = ""'' else ''swtpm_expected_fsid = "${cfg.tpm.expectedFsid}"''; }
     { from = ''#swtpm_lock_timeout = 120'';
       to = ''swtpm_lock_timeout = ${toString cfg.tpm.lockTimeout}''; }
-  ];
+  ]
+  # aarch64: Cloud Hypervisor describes the TPM (CRB at 0xfed40000) only in
+  # ACPI, but a directly booted arm64 kernel uses the device tree unless told
+  # otherwise, so the guest never sees /dev/tpm0.
+  ++ lib.optional pkgs.stdenv.hostPlatform.isAarch64
+    { from = ''kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"'';
+      to = ''kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1 acpi=force"''; };
   kataConfigMissing = lib.filter (e: !lib.hasInfix e.from kataConfigUpstream) kataConfigEdits;
   kataConfig =
     if kataConfigMissing != [ ] then
