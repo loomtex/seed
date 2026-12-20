@@ -194,6 +194,15 @@
         meta = old.meta // { broken = false; };
       });
 
+      # aarch64: CLH's TPM CRB device rejects 64-bit register reads, which
+      # arm64 guests use for CTRL_RSP_ADDR; tpm_crb then fails with -EIO.
+      # x86_64 keeps the stock package (its guests split the read).
+      cloud-hypervisor = if final.stdenv.hostPlatform.isAarch64
+        then prev.cloud-hypervisor.overrideAttrs (old: {
+          patches = (old.patches or []) ++ [ ./patches/cloud-hypervisor-tpm-crb-64bit-read.patch ];
+        })
+        else prev.cloud-hypervisor;
+
       # Zitadel v4 — nixpkgs is stuck on v2.71.7
       zitadel = final.callPackage ./pkgs/zitadel/package.nix {};
 

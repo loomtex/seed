@@ -1,0 +1,25 @@
+diff --git a/devices/src/tpm.rs b/devices/src/tpm.rs
+--- a/devices/src/tpm.rs
++++ b/devices/src/tpm.rs
+@@ -394,7 +394,20 @@
+             offset &= 0xff;
+             let reg_offset = offset & !0x3;
+ 
+-            if data.len() <= 4 && (reg_offset as usize) < TPM_CRB_R_MAX {
++            if data.len() == 8 && offset & 0x7 == 0 && (offset as usize) + 4 < TPM_CRB_R_MAX {
++                // Seed: aligned 64-bit read of a register pair (e.g.
++                // CTRL_RSP_ADDR, CTRL_CMD_LADDR/HADDR). Linux's tpm_crb reads
++                // CTRL_RSP_ADDR with an 8-byte memcpy_fromio, which arm64
++                // performs as a single 64-bit load (x86 splits it into 32-bit
++                // loads). Rejecting it left the response address zero and the
++                // guest driver failed its first command with -EIO.
++                let lo = self.regs[offset as usize];
++                let hi = self.regs[offset as usize + 4];
++                let mut bytes = [0u8; 8];
++                bytes[..4].copy_from_slice(&lo.to_le_bytes());
++                bytes[4..].copy_from_slice(&hi.to_le_bytes());
++                data.copy_from_slice(&bytes);
++            } else if data.len() <= 4 && (reg_offset as usize) < TPM_CRB_R_MAX {
+                 let mut val = self.regs[reg_offset as usize];
+ 
+                 // Per the TCG PC Client Platform TPM Profile (PTP) spec, bit 0
