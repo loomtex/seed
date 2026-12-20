@@ -52,12 +52,16 @@ let
       builtins.replaceStrings (map (e: e.from) kataConfigEdits) (map (e: e.to) kataConfigEdits) kataConfigUpstream;
 
   # MetalLB: bare-metal LoadBalancer implementation (L2/BGP)
-  # Using FRR mode for IPv6 BGP support (native mode only supports IPv4 BGP)
+  # Using FRR mode for IPv6 BGP support (native mode only supports IPv4 BGP).
+  # 0.16 made frr-k8s the default and deprecated FRR mode, but still ships
+  # this manifest. Needs >= 0.16.1 on Kubernetes >= 1.36: earlier BGPPeer CRDs
+  # declare the ASNs int32 with a uint32 maximum, which the apiserver now
+  # rejects when a BGPPeer is created (existing ones still update).
   metallbManifests = pkgs.runCommand "seed-metallb-manifests" {} ''
     mkdir -p $out
     cp ${pkgs.fetchurl {
-      url = "https://raw.githubusercontent.com/metallb/metallb/v0.15.3/config/manifests/metallb-frr.yaml";
-      hash = "sha256-WgxErUBZ6ZEtivCxL7A11Hp1YZ6RNzf1onWWIOerV2k=";
+      url = "https://raw.githubusercontent.com/metallb/metallb/v0.16.2/config/manifests/metallb-frr.yaml";
+      hash = "sha256-CvVliug4L8Wtp7bfnQWg4sHhOrLl9f8xgAezO1E5i1s=";
     }} $out/metallb-frr.yaml
   '';
 

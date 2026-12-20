@@ -74,7 +74,7 @@ When `seed.enable = true`, the module sets:
 - `systemd.services.k3s.path` — kata-runtime + hypervisor in service PATH
 - `systemd.services.k3s.serviceConfig.DeviceAllow` — KVM + vhost device access
 - RuntimeClass manifest auto-deployed via ExecStartPre (server role)
-- MetalLB v0.15.3 manifest auto-deployed via ExecStartPre (server role)
+- MetalLB v0.16.2 manifest auto-deployed via ExecStartPre (server role)
 - Optional `seed.k3s.dualStack` for IPv4+IPv6 cluster/service CIDRs
 
 ### Kata config patching
@@ -282,7 +282,7 @@ Services are created with `ipFamilies: ["IPv6"]` and `ipFamilyPolicy: SingleStac
 
 ### MetalLB
 
-The seed module deploys MetalLB v0.15.3 via k3s auto-deploy manifests. k3s's built-in ServiceLB is disabled (it can't handle dual-stack — port conflicts when both IPv4 and IPv6 services bind the same host port).
+The seed module deploys MetalLB v0.16.2 via k3s auto-deploy manifests. k3s's built-in ServiceLB is disabled (it can't handle dual-stack — port conflicts when both IPv4 and IPv6 services bind the same host port).
 
 The controller configures MetalLB on startup:
 - Creates an `IPAddressPool` named `seed-pool` with both the IPv4 /32 and IPv6 /64 ranges
