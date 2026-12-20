@@ -129,8 +129,10 @@ in {
         example = "enp1s0f1";
         description = ''
           Interface that carries node-to-node traffic (etcd, MetalLB memberlist,
-          flannel VXLAN). When set, those ports are opened on it only; otherwise
-          on every interface, including a public one.
+          flannel VXLAN). When set, flannel tunnels over it (--flannel-iface)
+          and those ports are opened on it only. Leave it unset only on hosts
+          whose sole NIC is already behind a cluster-only firewall (e.g. an
+          AWS security group): the ports are then open on every interface.
         '';
       };
 
@@ -340,6 +342,12 @@ in {
         (lib.optionals (cfg.role == "server" && cfg.k3s.dualStack) [
           "--cluster-cidr=10.42.0.0/16,fd00::/56"
           "--service-cidr=10.43.0.0/16,fd01::/108"
+        ])
+        # Without it flannel picks the interface of the default route, so on
+        # a host with a public NIC cross-node pod traffic leaves the private
+        # network (and with IPv6, flannel tunnels to public addresses).
+        (lib.optionals (cfg.k3s.clusterInterface != null) [
+          "--flannel-iface" cfg.k3s.clusterInterface
         ])
         cfg.k3s.extraFlags
       ];

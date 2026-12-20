@@ -34,7 +34,7 @@ in {
   options.seed.vpcNic = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = if myEntry != null then myEntry.vpcNic or null else null;
-    description = "Name of the VPC NIC. When set with IPv6, forces flannel VXLAN to use this interface.";
+    description = "Name of the VPC NIC. Becomes seed.k3s.clusterInterface (flannel VXLAN and cluster ports on this interface only).";
   };
 
   options.seed.vpcMtu = lib.mkOption {
@@ -55,15 +55,11 @@ in {
   };
 
   config = lib.mkIf (cfg.vpcAddress != null) (lib.mkMerge [
-  # Force flannel VXLAN to use the VPC NIC so IPv6 tunnels go over VPC
-  # instead of public addresses. Without this, flannel auto-detects the
-  # public IPv6 and cross-node pod traffic fails. Only k3s nodes import
-  # seed's node module; puncher and stake use this profile without it.
+  # The VPC NIC is the cluster interface: flannel VXLAN tunnels over it
+  # (seed passes --flannel-iface) and etcd, memberlist and VXLAN are opened
+  # only there, never on the public NIC. Only k3s nodes import seed's node
+  # module; puncher and stake use this profile without it.
   (lib.optionalAttrs (options.seed ? k3s) {
-    seed.k3s.extraFlags = lib.mkIf (cfg.vpcNic != null && cfg.vpcIpv6 != null) [
-      "--flannel-iface" cfg.vpcNic
-    ];
-    # etcd, memberlist and VXLAN only on the VPC, never the public NIC.
     seed.k3s.clusterInterface = lib.mkIf (cfg.vpcNic != null) cfg.vpcNic;
   })
   {
