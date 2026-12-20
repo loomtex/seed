@@ -1,0 +1,76 @@
+diff --git a/virtcontainers/clh.go b/virtcontainers/clh.go
+index cf387c1e3..4b38283e1 100644
+--- a/virtcontainers/clh.go
++++ b/virtcontainers/clh.go
+@@ -664,8 +664,10 @@ func (clh *cloudHypervisor) CreateVM(ctx context.Context, id string, network Net
+ 	// Set initial amount of cpu's for the virtual machine
+ 	clh.vmconfig.Cpus = chclient.NewCpusConfig(int32(clh.config.NumVCPUs()), int32(clh.config.DefaultMaxVCPUs))
+ 
+-	if pathExists("/dev/mshv") {
+-		// The nested property is true by default, but is not supported yet on MSHV.
++	if pathExists("/dev/mshv") || !hostSupportsNestedVirt() {
++		// The nested property is true by default, but is not supported yet
++		// on MSHV. Cloud Hypervisor >= v55 refuses to boot a VM that asks
++		// for it on an aarch64 host whose KVM can't give guests EL2.
+ 		clh.vmconfig.Cpus.SetNested(false)
+ 	}
+ 
+diff --git a/virtcontainers/clh_nested_linux_amd64.go b/virtcontainers/clh_nested_linux_amd64.go
+new file mode 100644
+index 000000000..32ca3e1b3
+--- /dev/null
++++ b/virtcontainers/clh_nested_linux_amd64.go
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package virtcontainers
++
++// hostSupportsNestedVirt: on x86_64 Cloud Hypervisor only filters the
++// VMX/SVM CPUID bits by the nested setting and never fails, so keep the
++// upstream default (nested on; the guest gets VMX/SVM when KVM allows it).
++func hostSupportsNestedVirt() bool { return true }
+diff --git a/virtcontainers/clh_nested_linux_arm64.go b/virtcontainers/clh_nested_linux_arm64.go
+new file mode 100644
+index 000000000..20fa0efba
+--- /dev/null
++++ b/virtcontainers/clh_nested_linux_arm64.go
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package virtcontainers
++
++import "syscall"
++
++const (
++	kvmCheckExtension = 0xae03 // _IO(KVMIO, 0x03)
++	kvmCapArmEL2      = 240    // KVM_CAP_ARM_EL2 (Linux 6.16)
++)
++
++// hostSupportsNestedVirt reports whether KVM can give guests a virtual EL2
++// (FEAT_NV2 hardware and a host booted with kvm-arm.mode=nested). This is
++// the check Cloud Hypervisor makes before refusing a nested VM, so asking
++// only when it passes keeps VMs bootable on hosts without it (Neoverse N1:
++// Graviton 2, Ampere Altra).
++func hostSupportsNestedVirt() bool {
++	kvm, err := syscall.Open("/dev/kvm", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
++	if err != nil {
++		return false
++	}
++	defer syscall.Close(kvm)
++	ret, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(kvm), kvmCheckExtension, kvmCapArmEL2)
++	return errno == 0 && int(ret) > 0
++}
+diff --git a/virtcontainers/clh_nested_other.go b/virtcontainers/clh_nested_other.go
+new file mode 100644
+index 000000000..61bd8ece1
+--- /dev/null
++++ b/virtcontainers/clh_nested_other.go
+@@ -0,0 +1,8 @@
++//go:build linux && !amd64 && !arm64
++
++// SPDX-License-Identifier: Apache-2.0
++
++package virtcontainers
++
++// hostSupportsNestedVirt: Cloud Hypervisor has no nested support elsewhere.
++func hostSupportsNestedVirt() bool { return false }

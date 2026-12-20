@@ -194,20 +194,18 @@
         meta = old.meta // { broken = false; };
       });
 
-      # aarch64 vTPM fixes for CLH (x86_64 keeps the stock package):
+      # vTPM fixes for CLH, found on aarch64 but wrong on any host:
       # - the CRB device rejected 64-bit register reads, which arm64 guests
-      #   use for CTRL_RSP_ADDR (x86 splits them);
+      #   use for CTRL_RSP_ADDR (x86 guests split them, so it never showed);
       # - a 100 ms read timeout on the swtpm data socket, shorter than
-      #   software TPM2_SelfTest takes on Neoverse N1.
+      #   software TPM2_SelfTest takes on Neoverse N1 (or a busy x86 host).
       # Either one made the guest's tpm_crb fail with -EIO.
-      cloud-hypervisor = if final.stdenv.hostPlatform.isAarch64
-        then prev.cloud-hypervisor.overrideAttrs (old: {
-          patches = (old.patches or []) ++ [
-            ./patches/cloud-hypervisor-tpm-crb-64bit-read.patch
-            ./patches/cloud-hypervisor-tpm-read-timeout.patch
-          ];
-        })
-        else prev.cloud-hypervisor;
+      cloud-hypervisor = prev.cloud-hypervisor.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [
+          ./patches/cloud-hypervisor-tpm-crb-64bit-read.patch
+          ./patches/cloud-hypervisor-tpm-read-timeout.patch
+        ];
+      });
 
       # Zitadel v4 — nixpkgs is stuck on v2.71.7
       zitadel = final.callPackage ./pkgs/zitadel/package.nix {};
@@ -227,15 +225,18 @@
           ./patches/kata-multi-mount-rootfs.patch
           ./patches/kata-tpm-socket.patch
           ./patches/kata-shim-swtpm.patch
+        # 5. Request nested virtualization from CLH only where KVM can give
+        #    guests EL2 (aarch64: KVM_CAP_ARM_EL2, FEAT_NV2 hosts booted with
+        #    kvm-arm.mode=nested). CLH v55 refuses to boot a nested VM on
+        #    hosts without it (Neoverse N1: Graviton 2, Ampere Altra).
+        #    x86_64 keeps upstream's default (nested on).
+          ./patches/kata-clh-nested-host-cap.patch
         ]
-        # 5. Never request nested virtualization from CLH (v55 refuses to
-        #    boot on hosts without it, e.g. Neoverse N1). aarch64-only for
-        #    now so x86_64 kata stays unchanged on atl1.
         # 6. Serial port in Null (not Off) mode outside debug: on aarch64 CLH
         #    still publishes an SPCR table, and an acpi=force guest stalls
-        #    writing to the missing UART.
+        #    writing to the missing UART. x86 has no SPCR; a Null UART there
+        #    would only add port I/O exits.
         ++ final.lib.optionals final.stdenv.hostPlatform.isAarch64 [
-          ./patches/kata-clh-no-nested.patch
           ./patches/kata-clh-serial-null.patch
         ];
 
