@@ -38,7 +38,9 @@ in {
   fileSystems.${tpmDir} = lib.mkIf (!isServer) {
     device = "${net.nodes.arm-1}:${tpmDir}";
     fsType = "nfs4";
-    options = [ "hard" "_netdev" ];
+    # Wait for the network: at boot the mount otherwise ran before dhcpcd had
+    # an address ("Network is unreachable") and k3s, which requires it, failed.
+    options = [ "hard" "_netdev" "x-systemd.after=network-online.target" "x-systemd.wants=network-online.target" ];
   };
   systemd.services.k3s = lib.mkIf (!isServer) {
     requires = [ "var-lib-seed\\x2dcontroller-tpm.mount" ];
